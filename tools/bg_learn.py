@@ -88,6 +88,11 @@ class STDE:
         self.kp_hi, self.kp_lo, self.kn_hi, self.kn_lo = (pick(self.K_HAT, j) for j in range(4))
         self.rho, self.theta, self.nkmax = (pick(self.NK, j) for j in range(3))
         self.scale = self.LR * dt_s * (g0 / self.G_MEAN_AUTH) / (rate_pre / self.RATE_SYN)   # [nC]
+        # диагностика: суммарные вклады в пригодности «пре→пост» и «пост→пре» по типу [D1, D2]
+        # (у авторов на тонике равновесие D1 при отношении ≈ 1.5: k̂_pos 0.21, k̂_neg −0.32 при DA 3)
+        self.is_d2 = is_d2
+        self.e_pos = torch.zeros(2, device=dev)
+        self.e_neg = torch.zeros(2, device=dev)
 
     def step(self, g: torch.Tensor, pre: torch.Tensor | None, onehot: torch.Tensor, post: torch.Tensor,
              phi: torch.Tensor | None = None) -> torch.Tensor:
@@ -95,11 +100,17 @@ class STDE:
         if pre is not None:
             p3 = pre[:, :, None] * onehot[:, None, :]
             self.s_pos += p3
-            self.neg += self.s_neg[:, :, None] * p3
+            dn = self.s_neg[:, :, None] * p3
+            self.neg += dn
+            dn = dn.sum((0, 2))
+            self.e_neg += torch.stack((dn[~self.is_d2].sum(), dn[self.is_d2].sum()))
         self.s_pos -= self.s_pos * (self.dt / self.TAU_PRE)
         self.neg -= self.neg * (self.dt / self.TAU_ELIG)
         self.s_neg += post
-        self.pos += self.s_pos * post[:, :, None]
+        dp = self.s_pos * post[:, :, None]
+        self.pos += dp
+        dp = dp.sum((0, 2))
+        self.e_pos += torch.stack((dp[~self.is_d2].sum(), dp[self.is_d2].sum()))
         self.s_neg -= self.s_neg * (self.dt / self.TAU_POST)
         self.pos -= self.pos * (self.dt / self.TAU_ELIG)
         if phi is not None:
@@ -295,6 +306,12 @@ def main(o: dict) -> None:
                 per = " ".join(f"{TASKS[k]} {float(rw[tk == k].mean()):.2f}" for k in range(3))
             print(f"проба {tr + 1}: верно {float(rr.mean()):.2f} ({per}), SNr {float(sn_hz.mean()):.1f} Гц, "
                   f"{time.time() - t0:.0f} с", flush=True)
+            if stde_on:
+                rt = (stde.e_pos / stde.e_neg.clamp(min=1e-9)).tolist()
+                gm = torch.stack(log["g_mean"][-1:]).view(nch, 2, 3).mean((0, 2)) / g0
+                print(f"  STDE пре→пост/пост→пре: D1 {rt[0]:.2f}, D2 {rt[1]:.2f}; вес/g0: D1 {float(gm[0]):.3f}, "
+                      f"D2 {float(gm[1]):.3f}", flush=True)
+                stde.e_pos.zero_(); stde.e_neg.zero_()
     hz, op_all = torch.stack(log["msn_hz"]), torch.stack(log["open"])   # [T, B, nch, 2], [T, B, nch]
     for nm_, d2 in (("D1 (Go)", 0), ("D2 (NoGo)", 1)):
         h = hz[..., d2]

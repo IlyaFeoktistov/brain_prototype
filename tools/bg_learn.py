@@ -52,6 +52,67 @@ CORRECT = torch.tensor([[1, 0], [0, 0], [0, 1]], dtype=torch.bool)   # каки�
 DELAY_STEPS = 25   # 2.5 мс — задержка входа коры на MSN (conn C1_M1, C2_M2)
 
 
+class STDE:
+    """Трёхфакторная пластичность кора → MSN — Gurney, Humphries & Redgrave 2015
+    (https://doi.org/10.1371/journal.pbio.1002034; код ModelDB 184175, STDE_Shen_batch.m, make_stde_pars.m).
+
+    Синапс (b, i, k) — вход задачи k на MSN i агента b (один пуассоновский «агрегат» на клетку и задачу).
+    Пре-след S_pos (τ 20 мс) копится пре-спайками, пост-след S_neg (τ 20 мс) — спайками MSN;
+    пригодности: pos += S_pos на пост-спайк, neg += S_neg·пре; обе спадают с τ 0.3 с.
+    Дофамин — концентрация: тоника 3, фазический скачок φ, спад τ 20 мс; α = Нака–Раштон(DA) ≤ 1;
+    коэффициенты k̂ = α·k̂_hi + (1 − α)·k̂_lo (свои у D1 и D2 — знак D2 обращается ими, а не правилом);
+    dg/dt = LR·(pos·k̂_pos + neg·k̂_neg) — непрерывно, и при тонике.
+    Перевод в наши единицы: вес авторов — проводимость AMPA со средним 0.4·6.8687/6 = 0.458 (потолок 5×);
+    у нас g — множитель веса AMPA, g0 соответствует среднему авторов → Δg = g0/0.458 · Δg_авт;
+    агрегат с частотой ρ представляет ρ/25 синапсов (частота сильного входа авторов rate_hi 25 Гц) —
+    пригодность агрегата — сумма пригодностей синапсов, вес — их среднее → делим на ρ/25.
+    """
+
+    TAU_PRE = TAU_POST = 0.02      # s_stdp_elgibility.tau_pos / tau_neg, с
+    TAU_ELIG = 0.3                 # tau_elig_pos = tau_elig_neg, с
+    LR = 0.65                      # D1 и D2
+    K_HAT = {False: (1.3, -0.4, 0.0, -0.5),     # D1: k̂_pos hi, lo, k̂_neg hi, lo
+             True: (0.35, 0.3, -0.85, 0.3)}     # D2
+    NK = {False: (1.2, 6.0, 1.2), True: (1.4, 1.8, 1.0)}   # NK_rho, NK_theta, NK_max
+    DA_TONIC, TAU_PHI, DA_PHASIC = 3.0, 0.02, 20.0
+    G_MEAN_AUTH = 0.4 * 6.8687 / 6.0
+    RATE_SYN = 25.0
+
+    def __init__(self, B: int, nC: int, is_d2: torch.Tensor, rate_pre: torch.Tensor, g0: float, dt_s: float, dev):
+        self.dt = dt_s
+        sh = (B, nC, 3)
+        self.s_pos, self.pos, self.neg = (torch.zeros(sh, device=dev) for _ in range(3))
+        self.s_neg = torch.zeros(B, nC, device=dev)
+        self.da = torch.full((B,), self.DA_TONIC, device=dev)
+        pick = lambda tab, j: torch.where(is_d2, tab[True][j], tab[False][j]).to(dev)
+        self.kp_hi, self.kp_lo, self.kn_hi, self.kn_lo = (pick(self.K_HAT, j) for j in range(4))
+        self.rho, self.theta, self.nkmax = (pick(self.NK, j) for j in range(3))
+        self.scale = self.LR * dt_s * (g0 / self.G_MEAN_AUTH) / (rate_pre / self.RATE_SYN)   # [nC]
+
+    def step(self, g: torch.Tensor, pre: torch.Tensor | None, onehot: torch.Tensor, post: torch.Tensor,
+             phi: torch.Tensor | None = None) -> torch.Tensor:
+        """pre [B, nC] — пре-спайки входа задачи (k по onehot [B, 3]) или None; post [B, nC] — спайки MSN."""
+        if pre is not None:
+            p3 = pre[:, :, None] * onehot[:, None, :]
+            self.s_pos += p3
+            self.neg += self.s_neg[:, :, None] * p3
+        self.s_pos -= self.s_pos * (self.dt / self.TAU_PRE)
+        self.neg -= self.neg * (self.dt / self.TAU_ELIG)
+        self.s_neg += post
+        self.pos += self.s_pos * post[:, :, None]
+        self.s_neg -= self.s_neg * (self.dt / self.TAU_POST)
+        self.pos -= self.pos * (self.dt / self.TAU_ELIG)
+        if phi is not None:
+            self.da = self.da + phi
+        self.da = self.da - self.da * (self.dt / self.TAU_PHI) + self.DA_TONIC * (self.dt / self.TAU_PHI)
+        d = self.da.clamp(min=0.0)[:, None]
+        nk = d ** self.rho
+        a = (self.nkmax * nk / (nk + self.theta ** self.rho)).clamp(max=1.0)      # [B, nC]
+        kp = a * self.kp_hi + (1 - a) * self.kp_lo
+        kn = a * self.kn_hi + (1 - a) * self.kn_lo
+        return g + self.scale[:, None] * (self.pos * kp[:, :, None] + self.neg * kn[:, :, None])
+
+
 def main(o: dict) -> None:
     dev = o.get("device", "cuda")
     seed = int(o.get("seed", 1))
@@ -99,6 +160,26 @@ def main(o: dict) -> None:
         lo_, hi_ = (float(x) for x in o["sweep"].split(","))
         g0s = torch.linspace(lo_, hi_, B)
         g = (g0s[:, None, None] * 2 * torch.rand(B, nC, 3, generator=gen)).to(dev)
+    stde_on = o.get("rule", "pbwm") == "stde"
+    if stde_on:
+        # начальные веса как у авторов (STDE_Shen_batch.m): среднее ± 10%, не меньше 0.5 среднего; среднее — g0
+        g = g0 * (1.0 + 0.1 * torch.randn(B, nC, 3, generator=gen))
+        g = torch.where(g <= 0, 0.5 * g0, g)
+        if "sweep" in o:   # калибровка: среднее веса строки — linspace(a, b, B) (вес в долях g0 — g/g0), без учёбы
+            g = g * (g0s / g0)[:, None, None]   # при g0 = pre: множитель веса строки g0s/pre
+        g = g.to(dev)
+        # вход задачи: постоянная частота агрегата фон·pre (pre 0.43 — частота прежней калибровки б3а),
+        # вес AMPA = w·g/pre; начальное среднее g0 — у порога открытия (sweep 2026-11-29: 0.43 → 17%,
+        # 0.64 → 60%, 0.67 → 47%, 0.71 → 40/70%, 0.81 → 90%) — g0=0.67, потолок 5·g0 как у авторов
+        pre = float(o.get("pre", 0.43))
+        gmax = float(o.get("gmax", 5.0 * g0))
+        rate_pre = base * pre
+        stde = STDE(B, nC, is_d2, rate_pre, g0, DT * 1e-3, dev)
+        lam_task = rate_pre[None, :] * (DT * 1e-3)
+        phi_due = torch.zeros(B, device=dev)          # фазический дофамин, ждущий своего времени
+        DA_DELAY = int(round(150.0 / DT))             # 150 мс после окна (DA_time 1.55 с при конце стимула 1.4 с)
+        print(f"STDE: MSN {nC}, частота агрегата {float(rate_pre.mean()):.0f} Гц "
+              f"(≈{float(rate_pre.mean()) / STDE.RATE_SYN:.0f} синапсов)", flush=True)
     V = torch.zeros(B, 3, device=dev)
     sn = [torch.arange(net.off["SN"][0] + c, net.off["SN"][1], nch, device=dev) for c in range(nch)]
     sn_n = torch.tensor([len(x) for x in sn], device=dev, dtype=torch.float)
@@ -115,9 +196,13 @@ def main(o: dict) -> None:
     maint = torch.full((B,), -1, dtype=torch.long, device=dev)   # среда: буква последнего S (−1 — нет)
     reg = torch.full((B, nm), -1, dtype=torch.long, device=dev)  # полосы ПФК (костыль-регистры)
     trace = torch.zeros(B, nC, 3, device=dev)
+    onehot = torch.zeros(B, 3, device=dev)
     for tr in range(trials):
-        for _ in range(steps_rest):
-            net.step()
+        for j in range(steps_rest):
+            s = net.step()
+            if stde_on and tr > 0 and "sweep" not in o:
+                g = stde.step(g, None, onehot, s[:, cells].float(),
+                              phi_due if j == DA_DELAY else None).clamp(0.0, gmax)
         if sir:
             # среда sir (sir2_env.go StepSIR, одна ячейка): S — только если хранить нечего, R — только если есть
             allowed = torch.stack([maint < 0, torch.ones_like(maint, dtype=torch.bool), maint >= 0], 1).float()
@@ -125,16 +210,25 @@ def main(o: dict) -> None:
             letter = torch.where(task == 2, torch.full_like(task, -1), torch.randint(0, 4, (B,), generator=gen).to(dev))
         else:
             task = torch.randint(0, 3, (B,), generator=gen).to(dev)
-        rate = base[None, :] * g[ar, :, task]                       # [B, nC], Гц
-        lam = rate * (DT * 1e-3)
+        if stde_on:
+            onehot = torch.nn.functional.one_hot(task, 3).float()
+            lam = lam_task.expand(B, -1)
+        else:
+            rate = base[None, :] * g[ar, :, task]                       # [B, nC], Гц
+            lam = rate * (DT * 1e-3)
         n_msn = torch.zeros(B, nC, device=dev)
         n_sn = torch.zeros(B, nch, device=dev)
         for _ in range(steps_win):
             c = torch.poisson(lam)
             slot = (net.k + DELAY_STEPS) % net.D
-            net.ring[slot, 0][:, cells] += (c * w_ampa).to(net.ring.dtype)
+            if stde_on:   # учится только AMPA (как у авторов), NMDA — постоянный вес
+                net.ring[slot, 0][:, cells] += (c * w_ampa * g[ar, :, task] / pre).to(net.ring.dtype)
+            else:
+                net.ring[slot, 0][:, cells] += (c * w_ampa).to(net.ring.dtype)
             net.ring[slot, 1][:, cells] += (c * w_nmda).to(net.ring.dtype)
             s = net.step()
+            if stde_on and "sweep" not in o:
+                g = stde.step(g, c, onehot, s[:, cells].float()).clamp(0.0, gmax)
             n_msn += s[:, cells].float()
             for ch in range(nch):
                 n_sn[:, ch] += s[:, sn[ch]].float().sum(1)
@@ -164,13 +258,19 @@ def main(o: dict) -> None:
             da = torch.where(is_r, torch.nan_to_num(r) - pred, torch.zeros_like(pred))
             sat = ((V[:, 2] > p_hi) & (da > 0)) | ((V[:, 2] < p_lo) & (da < 0))
             V[:, 2] += alpha * torch.where(sat, torch.zeros_like(da), da)
+            if stde_on:
+                # фазический дофамин = скачок авторов (20) × ошибка предсказания; шум авторов DA_std 0.55
+                # на пробу с дофамином (make_stde_pars.m); придёт через 150 мс после окна
+                phi_due = torch.where(is_r & ("nophasic" not in o), STDE.DA_PHASIC * da + 0.55 * torch.randn(B, generator=gen).to(dev),
+                                      torch.zeros_like(da))
+        if sir and not stde_on:
             # след PBWM (DWtMatrix, Decay 1): tr += ntr − min(1, |ntr|)·tr — у весов входа этой пробы
             t_old = trace[ar, :, task]
             trace[ar, :, task] = t_old + ntr - ntr.abs().clamp(max=1.0) * t_old
             # обучение по всем следам при дофамине
             mult = torch.where(is_d2[None, :, None] & (da[:, None, None] > 0) & (trace < 0), 0.1, 1.0)
             g = (g + lr * da[:, None, None] * sgn[:, :, None] * trace * mult).clamp(0.0, gmax)
-        else:
+        elif not sir:
             r = (opened == CORRECT.to(dev)[task]).all(1).float()
             da = r - V[ar, task]
             V[ar, task] += alpha * da

@@ -233,6 +233,14 @@ def main(o: dict) -> None:
     def net_step() -> torch.Tensor:
         """Шаг сети; при thal=1 — шаг Pf каналов по спайкам SNr и их вклад на MSN своего канала."""
         s_ = net.step()
+        if psth["on"]:
+            psth["acc"] += torch.cat([s_[:, cells].float() @ grp.T,                    # D1/D2 по каналам [B, 2nch]
+                                      torch.stack([s_[:, sn[c]].float().sum(1) for c in range(nch)], 1),
+                                      thal.n_spk_step if thal_on else torch.zeros(B, nch, device=dev)], 1)
+            psth["k"] += 1
+            if psth["k"] % PSTH_BIN == 0:
+                psth["bins"].append(psth["acc"].cpu())
+                psth["acc"] = torch.zeros_like(psth["acc"])
         if thal_on:
             out = thal.step(s_)
             slot = (net.k + DELAY_STEPS) % net.D
@@ -256,6 +264,9 @@ def main(o: dict) -> None:
     log = {k: [] for k in ("task", "open", "reward", "da", "g_mean", "msn_hz")}
     # частота MSN в окне по каналу и типу: [nch, 2] (D1, D2) — проверка, спайкует ли NoGo в открытом канале
     grp = torch.stack([(chan == ch) & (is_d2 == d2) for ch in range(nch) for d2 in (False, True)]).float()  # [2nch, nC]
+    # развёртка во времени (psth=1): бины 10 мс — D1/D2 по каналам (сумма спайков), SNr, Pf; начала окон
+    PSTH_BIN = int(round(10.0 / DT))
+    psth = {"on": False, "acc": torch.zeros(B, 4 * nch, device=dev), "k": 0, "bins": [], "win": []}
     t0 = time.time()
     # прогрев warm мс
     for _ in range(int(round(warm / DT))):
@@ -269,6 +280,7 @@ def main(o: dict) -> None:
     trace = torch.zeros(B, nC, 3, device=dev)
     onehot = torch.zeros(B, 3, device=dev)
     th_log = []                               # [покой, окно открыт, окно закрыт] Гц Pf по пробам
+    psth["on"] = o.get("psth", "0") == "1"
     for tr in range(trials):
         if thal_on:
             thal.n_spk.zero_()
@@ -298,6 +310,7 @@ def main(o: dict) -> None:
             th_rest = thal.n_spk / thal.n / (rest / 1000.0)               # [B, nch] Гц
             thal.n_spk.zero_()
         n_msn = torch.zeros(B, nC, device=dev)
+        psth["win"].append(psth["k"])
         if stde_on:
             stde.win = 1
         n_sn = torch.zeros(B, nch, device=dev)
@@ -419,6 +432,10 @@ def main(o: dict) -> None:
     if out:
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
         torch.save({k: torch.stack(v) for k, v in log.items()} | {"opts": o}, out + ".pt")
+        if psth["on"]:
+            torch.save({"bins": torch.stack(psth["bins"]), "win": psth["win"], "bin_ms": 10.0, "nch": nch,
+                        "n_grp": grp.sum(1).cpu(), "sn_n": sn_n.cpu(), "thal_n": thal.n if thal_on else 0},
+                       out + "_psth.pt")
         plot(out)
 
 

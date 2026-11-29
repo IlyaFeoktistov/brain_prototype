@@ -111,4 +111,5 @@ class Thal:
         out = sf * U_TM * self.x
         self.x = self.x - out
         self.n_spk += sf.sum(2)
+        self.n_spk_step = sf.sum(2)
         return out.view(self.B, -1) @ self.M                                  # [B, nC]

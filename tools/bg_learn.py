@@ -43,6 +43,7 @@ import torch
 from bg_lindahl import DT, Net
 from bg_select import go_nogo_par
 from bg_tune import oscillating
+import bg_thal
 
 PAR = "~/.brain/lindahl/dump/fig1_Beta_0_10000_tuned.json"
 THRESHOLD = 14.0
@@ -155,10 +156,18 @@ def main(o: dict) -> None:
     # при начальном весе g0 ток тот же — доля 3 · (3/25) · g0 (pre сокращается).
     task_bg = o.get("rule", "pbwm") == "stde" and o.get("taskbg", "1") != "0"
     BG_SYN = 3.0                                   # s_pattern.rate_lo, Гц на синапс (make_stde_pars.m)
-    if task_bg:
-        cut = 3.0 * (BG_SYN / 25.0) * g0
-        for inp in ("C1", "C2"):
-            par["node"][inp]["rate"] = float(par["node"][inp]["rate"]) * (1.0 - cut)
+    cut = 3.0 * (BG_SYN / 25.0) * g0 if task_bg else 0.0
+    # таламус каналов (thal=1, tools/bg_thal.py): вход Pf на MSN — часть глутаматного фона Lindahl; вычет —
+    # вклад Pf при частоте покоя 3.66 Гц: волокна · частота · вес спайка (в долях коркового) / фон узла
+    thal_on = o.get("thal", "0") == "1"
+    keep = {}
+    for inp, d2 in (("C1", False), ("C2", True)):
+        r0 = float(par["node"][inp]["rate"])
+        c_th = (round(bg_thal.N_GLU * bg_thal.FRAC_TH[d2]) * bg_thal.PF_HZ * bg_thal.PRQ / r0) if thal_on else 0.0
+        keep[inp] = 1.0 - cut - c_th
+        par["node"][inp]["rate"] = r0 * keep[inp]
+    if thal_on:
+        print(f"таламус Pf: фон коры C1 × {keep['C1']:.3f}, C2 × {keep['C2']:.3f} (задачи и Pf)", flush=True)
     par = oscillating(par, par["tuning"]["upp"], par["tuning"]["state"])
     net = Net(par, seed, dev, 10, B=B, compile_=True, fp32=True)
     # MSN каналов: D1 (M1) и D2 (M2), набор c — каждая вторая клетка
@@ -168,7 +177,7 @@ def main(o: dict) -> None:
         ca, cn = par["conn"][f"{inp}_{pop}_ampa"], par["conn"][f"{inp}_{pop}_nmda"]
         idx = torch.arange(a, z)
         cells.append(idx)
-        r_in = float(par["node"][inp]["rate"]) / ((1.0 - cut) if task_bg else 1.0)   # исходный фон коры
+        r_in = float(par["node"][inp]["rate"]) / keep[inp]   # исходный фон коры
         base.append(torch.full((z - a,), r_in))
         w_ampa.append(torch.full((z - a,), float(ca["weight"]["params"])))
         w_nmda.append(torch.full((z - a,), float(cn["weight"]["params"])))
@@ -209,7 +218,7 @@ def main(o: dict) -> None:
         lam_bg = (rate_pre * (BG_SYN / STDE.RATE_SYN) * (DT * 1e-3))[None, :, None].expand(B, nC, 3)
         if task_bg:
             print(f"фон синапсов задач {BG_SYN:.0f} Гц: агрегат {float(rate_pre.mean()) * BG_SYN / STDE.RATE_SYN:.0f} Гц × 3, "
-                  f"фон коры C1/C2 × {1.0 - cut:.3f}", flush=True)
+                  f"вычет из фона коры {cut:.3f}", flush=True)
         phi_due = torch.zeros(B, device=dev)          # фазический дофамин, ждущий своего времени
         DA_DELAY = int(round(150.0 / DT))             # 150 мс после окна (DA_time 1.55 с при конце стимула 1.4 с)
         print(f"STDE: MSN {nC}, частота агрегата {float(rate_pre.mean()):.0f} Гц "
@@ -221,9 +230,28 @@ def main(o: dict) -> None:
         net.ring[slot, 0][:, cells] += (w_ampa * (c3 * g).sum(-1) / pre).to(net.ring.dtype)
         net.ring[slot, 1][:, cells] += (w_nmda * c3.sum(-1)).to(net.ring.dtype)
 
+    def net_step() -> torch.Tensor:
+        """Шаг сети; при thal=1 — шаг Pf каналов по спайкам SNr и их вклад на MSN своего канала."""
+        s_ = net.step()
+        if thal_on:
+            out = thal.step(s_)
+            slot = (net.k + DELAY_STEPS) % net.D
+            net.ring[slot, 0][:, cells] += (w_ampa * th_w * out).to(net.ring.dtype)
+            net.ring[slot, 1][:, cells] += (w_nmda * th_w * bg_thal.NMDA_X * out).to(net.ring.dtype)
+        return s_
+
     V = torch.zeros(B, 3, device=dev)
     sn = [torch.arange(net.off["SN"][0] + c, net.off["SN"][1], nch, device=dev) for c in range(nch)]
     sn_n = torch.tensor([len(x) for x in sn], device=dev, dtype=torch.float)
+    if thal_on:
+        # частота коры → Pf: одна или linspace по строкам (калибровка: Pf ≈ 3.66 Гц при работающей SNr)
+        tc = [float(x) for x in o.get("thal_ctx", "100").split(",")]
+        ctx_hz = torch.linspace(tc[0], tc[-1], B) if len(tc) == 2 else torch.full((B,), tc[0])
+        thal = bg_thal.Thal(B, nch, int(o.get("thal_n", 20)), sn, chan, is_d2, ctx_hz, DT, dev, gen)
+        th_w = bg_thal.PRQ / bg_thal.U_TM          # вес на полный ресурс: спайк отдаёт U·x → PRQ при x = 1
+        print(f"таламус Pf: {thal.n} клеток на канал, кора → Pf {tc} Гц, волокон Pf на MSN D1/D2 "
+              f"{int(thal.nfib[~is_d2][0])}/{int(thal.nfib[is_d2][0])}, вес спайка × {bg_thal.PRQ:.2f}, "
+              f"τ_rec {bg_thal.TAU_REC:.1f} мс", flush=True)
     steps_rest, steps_win = int(round(rest / DT)), int(round(WIN / DT))
     log = {k: [] for k in ("task", "open", "reward", "da", "g_mean", "msn_hz")}
     # частота MSN в окне по каналу и типу: [nch, 2] (D1, D2) — проверка, спайкует ли NoGo в открытом канале
@@ -233,20 +261,23 @@ def main(o: dict) -> None:
     for _ in range(int(round(warm / DT))):
         if stde_on and task_bg:
             inject(torch.poisson(lam_bg))
-        net.step()
+        net_step()
     print(f"прогрев {time.time() - t0:.0f} с", flush=True)
     ar = torch.arange(B, device=dev)
     maint = torch.full((B,), -1, dtype=torch.long, device=dev)   # среда: буква последнего S (−1 — нет)
     reg = torch.full((B, nm), -1, dtype=torch.long, device=dev)  # полосы ПФК (костыль-регистры)
     trace = torch.zeros(B, nC, 3, device=dev)
     onehot = torch.zeros(B, 3, device=dev)
+    th_log = []                               # [покой, окно открыт, окно закрыт] Гц Pf по пробам
     for tr in range(trials):
+        if thal_on:
+            thal.n_spk.zero_()
         for j in range(steps_rest):
             c3 = None
             if stde_on and task_bg:
                 c3 = torch.poisson(lam_bg)
                 inject(c3)
-            s = net.step()
+            s = net_step()
             if stde_on and tr > 0 and "sweep" not in o:
                 g = stde.step(g, c3, s[:, cells].float(),
                               phi_due if j == DA_DELAY else None).clamp(0.0, gmax)
@@ -263,6 +294,9 @@ def main(o: dict) -> None:
         else:
             rate = base[None, :] * g[ar, :, task]                       # [B, nC], Гц
             lam = rate * (DT * 1e-3)
+        if thal_on:
+            th_rest = thal.n_spk / thal.n / (rest / 1000.0)               # [B, nch] Гц
+            thal.n_spk.zero_()
         n_msn = torch.zeros(B, nC, device=dev)
         if stde_on:
             stde.win = 1
@@ -279,13 +313,18 @@ def main(o: dict) -> None:
                 slot = (net.k + DELAY_STEPS) % net.D
                 net.ring[slot, 0][:, cells] += (c * w_ampa).to(net.ring.dtype)
                 net.ring[slot, 1][:, cells] += (c * w_nmda).to(net.ring.dtype)
-            s = net.step()
+            s = net_step()
             if stde_on and "sweep" not in o:
                 g = stde.step(g, c3, s[:, cells].float()).clamp(0.0, gmax)
             n_msn += s[:, cells].float()
             for ch in range(nch):
                 n_sn[:, ch] += s[:, sn[ch]].float().sum(1)
         sn_hz = n_sn / sn_n / (WIN / 1000.0)
+        if thal_on:
+            th_win = thal.n_spk / thal.n / (WIN / 1000.0)
+            op_ = sn_hz < THRESHOLD
+            th_log.append(torch.stack([th_rest.mean(1), (th_win * op_).sum(1) / op_.sum(1).clamp(min=1),
+                                       (th_win * ~op_).sum(1) / (~op_).sum(1).clamp(min=1)], 1).cpu())   # [B, 3]
         if stde_on:
             stde.win = 0
         opened = sn_hz < THRESHOLD                                   # [B, 2]
@@ -350,6 +389,13 @@ def main(o: dict) -> None:
                 per = " ".join(f"{TASKS[k]} {float(rw[tk == k].mean()):.2f}" for k in range(3))
             print(f"проба {tr + 1}: верно {float(rr.mean()):.2f} ({per}), SNr {float(sn_hz.mean()):.1f} Гц, "
                   f"{time.time() - t0:.0f} с", flush=True)
+            if thal_on:
+                tl = torch.stack(th_log[-10:]).mean(0)                       # [B, 3]
+                if len(o.get("thal_ctx", "100").split(",")) == 2:
+                    print("  Pf покой по строкам (кора→Pf Гц: Pf Гц): " + " ".join(
+                        f"{float(c):.0f}:{float(r):.2f}" for c, r in zip(ctx_hz, tl[:, 0])), flush=True)
+                tm = tl.mean(0).tolist()
+                print(f"  Pf: покой {tm[0]:.2f} Гц, окно — открытый канал {tm[1]:.2f}, закрытый {tm[2]:.2f} Гц", flush=True)
             if stde_on:
                 rt = (stde.e_pos.sum(0) / stde.e_neg.sum(0).clamp(min=1e-9)).tolist()
                 rw = (stde.e_pos / stde.e_neg.clamp(min=1e-9)).tolist()

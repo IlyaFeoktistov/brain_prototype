@@ -91,26 +91,26 @@ class STDE:
         # диагностика: суммарные вклады в пригодности «пре→пост» и «пост→пре» по типу [D1, D2]
         # (у авторов на тонике равновесие D1 при отношении ≈ 1.5: k̂_pos 0.21, k̂_neg −0.32 при DA 3)
         self.is_d2 = is_d2
-        self.e_pos = torch.zeros(2, device=dev)
-        self.e_neg = torch.zeros(2, device=dev)
+        self.e_pos = torch.zeros(2, 2, device=dev)    # [покой/окно, D1/D2]
+        self.e_neg = torch.zeros(2, 2, device=dev)
+        self.win = 0                                   # 1 — идёт окно пробы
 
-    def step(self, g: torch.Tensor, pre: torch.Tensor | None, onehot: torch.Tensor, post: torch.Tensor,
+    def step(self, g: torch.Tensor, p3: torch.Tensor | None, post: torch.Tensor,
              phi: torch.Tensor | None = None) -> torch.Tensor:
-        """pre [B, nC] — пре-спайки входа задачи (k по onehot [B, 3]) или None; post [B, nC] — спайки MSN."""
-        if pre is not None:
-            p3 = pre[:, :, None] * onehot[:, None, :]
+        """p3 [B, nC, 3] — пре-спайки агрегатов задач или None; post [B, nC] — спайки MSN."""
+        if p3 is not None:
             self.s_pos += p3
             dn = self.s_neg[:, :, None] * p3
             self.neg += dn
             dn = dn.sum((0, 2))
-            self.e_neg += torch.stack((dn[~self.is_d2].sum(), dn[self.is_d2].sum()))
+            self.e_neg[self.win] += torch.stack((dn[~self.is_d2].sum(), dn[self.is_d2].sum()))
         self.s_pos -= self.s_pos * (self.dt / self.TAU_PRE)
         self.neg -= self.neg * (self.dt / self.TAU_ELIG)
         self.s_neg += post
         dp = self.s_pos * post[:, :, None]
         self.pos += dp
         dp = dp.sum((0, 2))
-        self.e_pos += torch.stack((dp[~self.is_d2].sum(), dp[self.is_d2].sum()))
+        self.e_pos[self.win] += torch.stack((dp[~self.is_d2].sum(), dp[self.is_d2].sum()))
         self.s_neg -= self.s_neg * (self.dt / self.TAU_POST)
         self.pos -= self.pos * (self.dt / self.TAU_ELIG)
         if phi is not None:
@@ -142,11 +142,23 @@ def main(o: dict) -> None:
     par = go_nogo_par(json.load(open(os.path.expanduser(o.get("par", PAR)))), nch)
     # расписание входов коры — на всю длину прогона (в выгрузке — до sim_time 2000 мс)
     old_stop = float(par["simu"]["sim_time"])
-    par["simu"]["sim_time"] = 1000.0 + trials * (rest + WIN) + 100.0
+    warm = float(o.get("warm", 1000.0))         # прогрев, мс (до проб)
+    par["simu"]["sim_time"] = warm + trials * (rest + WIN) + 100.0
     for nd in par["node"].values():
         for st in nd.get("spike_setup") or []:
             if st.get("t_stop") is not None and float(st["t_stop"]) == old_stop:
                 st["t_stop"] = par["simu"]["sim_time"]
+    # фон 3 Гц на синапсах задач (rule=stde, taskbg=1 по умолчанию): у авторов каждый из 200 синапсов
+    # весь интервал получает rate_lo 3 Гц (STDE_Shen_batch.m, RANDOM_PATTERNS / PATTERN_MATCH_*), сильные
+    # в окне — 25 Гц. У нас на MSN три агрегата задач по ρ/25 синапсов (ρ = фон·pre), фон каждого —
+    # ρ·3/25 Гц с весом AMPA w·g/pre. Это часть фона коры, не добавка: фон C1/C2 уменьшается так, чтобы
+    # при начальном весе g0 ток тот же — доля 3 · (3/25) · g0 (pre сокращается).
+    task_bg = o.get("rule", "pbwm") == "stde" and o.get("taskbg", "1") != "0"
+    BG_SYN = 3.0                                   # s_pattern.rate_lo, Гц на синапс (make_stde_pars.m)
+    if task_bg:
+        cut = 3.0 * (BG_SYN / 25.0) * g0
+        for inp in ("C1", "C2"):
+            par["node"][inp]["rate"] = float(par["node"][inp]["rate"]) * (1.0 - cut)
     par = oscillating(par, par["tuning"]["upp"], par["tuning"]["state"])
     net = Net(par, seed, dev, 10, B=B, compile_=True, fp32=True)
     # MSN каналов: D1 (M1) и D2 (M2), набор c — каждая вторая клетка
@@ -156,7 +168,8 @@ def main(o: dict) -> None:
         ca, cn = par["conn"][f"{inp}_{pop}_ampa"], par["conn"][f"{inp}_{pop}_nmda"]
         idx = torch.arange(a, z)
         cells.append(idx)
-        base.append(torch.full((z - a,), float(par["node"][inp]["rate"])))
+        r_in = float(par["node"][inp]["rate"]) / ((1.0 - cut) if task_bg else 1.0)   # исходный фон коры
+        base.append(torch.full((z - a,), r_in))
         w_ampa.append(torch.full((z - a,), float(ca["weight"]["params"])))
         w_nmda.append(torch.full((z - a,), float(cn["weight"]["params"])))
         chan.append(torch.arange(z - a) % nch)
@@ -179,18 +192,35 @@ def main(o: dict) -> None:
         if "sweep" in o:   # калибровка: среднее веса строки — linspace(a, b, B) (вес в долях g0 — g/g0), без учёбы
             g = g * (g0s / g0)[:, None, None]   # при g0 = pre: множитель веса строки g0s/pre
         g = g.to(dev)
-        # вход задачи: постоянная частота агрегата фон·pre (pre 0.43 — частота прежней калибровки б3а),
-        # вес AMPA = w·g/pre; начальное среднее g0 — у порога открытия (sweep 2026-11-29: 0.43 → 17%,
-        # 0.64 → 60%, 0.67 → 47%, 0.71 → 40/70%, 0.81 → 90%) — g0=0.67, потолок 5·g0 как у авторов
-        pre = float(o.get("pre", 0.43))
+        # вход задачи: постоянная частота агрегата фон·pre, вес AMPA = w·g/pre; начальное среднее g0 — у порога
+        # открытия по устоявшимся пробам (первые ~4 пробы сеть разгоняется: без учёбы 0.00 → 0.47 → ~0.6 при
+        # любом прогреве). Sweep 2026-11-29 (pre 0.67, фон синапсов задач, пробы 9–30): 0.62 → 20%, 0.644 → 55%,
+        # 0.663 → 80%, 0.70 → 95% — g0 = 0.64 (без учёбы 0.59 открытий); потолок 5·g0 как у авторов
+        # pre — частота агрегата в долях фона = число синапсов задачи ρ/25 (ρ = фон·pre); по умолчанию pre = g0:
+        # вес спайка агрегата w·g/pre в начале равен весу синапса фона коры (у авторов все синапсы в начале
+        # равны). При pre 0.43 и g0 0.67 спайк был в 1.56 раза сильнее — лишние причинные пары: «пре→пост»/
+        # «пост→пре» D1 1.66–1.76, D2 1.49–1.55 при равновесии на тонике 1.45 / 1.42 → дрейф вверх; при pre = g0
+        # 1.48 / 1.36 (2026-11-29). Ток при начальном весе от pre не зависит (∝ pre · g/pre = g).
+        pre = float(o.get("pre", g0))
         gmax = float(o.get("gmax", 5.0 * g0))
         rate_pre = base * pre
         stde = STDE(B, nC, is_d2, rate_pre, g0, DT * 1e-3, dev)
         lam_task = rate_pre[None, :] * (DT * 1e-3)
+        lam_bg = (rate_pre * (BG_SYN / STDE.RATE_SYN) * (DT * 1e-3))[None, :, None].expand(B, nC, 3)
+        if task_bg:
+            print(f"фон синапсов задач {BG_SYN:.0f} Гц: агрегат {float(rate_pre.mean()) * BG_SYN / STDE.RATE_SYN:.0f} Гц × 3, "
+                  f"фон коры C1/C2 × {1.0 - cut:.3f}", flush=True)
         phi_due = torch.zeros(B, device=dev)          # фазический дофамин, ждущий своего времени
         DA_DELAY = int(round(150.0 / DT))             # 150 мс после окна (DA_time 1.55 с при конце стимула 1.4 с)
         print(f"STDE: MSN {nC}, частота агрегата {float(rate_pre.mean()):.0f} Гц "
               f"(≈{float(rate_pre.mean()) / STDE.RATE_SYN:.0f} синапсов)", flush=True)
+
+    def inject(c3: torch.Tensor) -> None:
+        """Спайки агрегатов задач [B, nC, 3] на MSN: AMPA с весом w·g/pre (учится), NMDA — постоянный w."""
+        slot = (net.k + DELAY_STEPS) % net.D
+        net.ring[slot, 0][:, cells] += (w_ampa * (c3 * g).sum(-1) / pre).to(net.ring.dtype)
+        net.ring[slot, 1][:, cells] += (w_nmda * c3.sum(-1)).to(net.ring.dtype)
+
     V = torch.zeros(B, 3, device=dev)
     sn = [torch.arange(net.off["SN"][0] + c, net.off["SN"][1], nch, device=dev) for c in range(nch)]
     sn_n = torch.tensor([len(x) for x in sn], device=dev, dtype=torch.float)
@@ -199,8 +229,10 @@ def main(o: dict) -> None:
     # частота MSN в окне по каналу и типу: [nch, 2] (D1, D2) — проверка, спайкует ли NoGo в открытом канале
     grp = torch.stack([(chan == ch) & (is_d2 == d2) for ch in range(nch) for d2 in (False, True)]).float()  # [2nch, nC]
     t0 = time.time()
-    # прогрев 1000 мс
-    for _ in range(int(round(1000.0 / DT))):
+    # прогрев warm мс
+    for _ in range(int(round(warm / DT))):
+        if stde_on and task_bg:
+            inject(torch.poisson(lam_bg))
         net.step()
     print(f"прогрев {time.time() - t0:.0f} с", flush=True)
     ar = torch.arange(B, device=dev)
@@ -210,9 +242,13 @@ def main(o: dict) -> None:
     onehot = torch.zeros(B, 3, device=dev)
     for tr in range(trials):
         for j in range(steps_rest):
+            c3 = None
+            if stde_on and task_bg:
+                c3 = torch.poisson(lam_bg)
+                inject(c3)
             s = net.step()
             if stde_on and tr > 0 and "sweep" not in o:
-                g = stde.step(g, None, onehot, s[:, cells].float(),
+                g = stde.step(g, c3, s[:, cells].float(),
                               phi_due if j == DA_DELAY else None).clamp(0.0, gmax)
         if sir:
             # среда sir (sir2_env.go StepSIR, одна ячейка): S — только если хранить нечего, R — только если есть
@@ -228,22 +264,30 @@ def main(o: dict) -> None:
             rate = base[None, :] * g[ar, :, task]                       # [B, nC], Гц
             lam = rate * (DT * 1e-3)
         n_msn = torch.zeros(B, nC, device=dev)
+        if stde_on:
+            stde.win = 1
         n_sn = torch.zeros(B, nch, device=dev)
         for _ in range(steps_win):
             c = torch.poisson(lam)
-            slot = (net.k + DELAY_STEPS) % net.D
             if stde_on:   # учится только AMPA (как у авторов), NMDA — постоянный вес
-                net.ring[slot, 0][:, cells] += (c * w_ampa * g[ar, :, task] / pre).to(net.ring.dtype)
+                # активная задача — 25 Гц на синапс, прочие — фон 3 Гц (слабые входы окна у авторов)
+                c3 = c[:, :, None] * onehot[:, None, :]
+                if task_bg:
+                    c3 = c3 + torch.poisson(lam_bg) * (1.0 - onehot[:, None, :])
+                inject(c3)
             else:
+                slot = (net.k + DELAY_STEPS) % net.D
                 net.ring[slot, 0][:, cells] += (c * w_ampa).to(net.ring.dtype)
-            net.ring[slot, 1][:, cells] += (c * w_nmda).to(net.ring.dtype)
+                net.ring[slot, 1][:, cells] += (c * w_nmda).to(net.ring.dtype)
             s = net.step()
             if stde_on and "sweep" not in o:
-                g = stde.step(g, c, onehot, s[:, cells].float()).clamp(0.0, gmax)
+                g = stde.step(g, c3, s[:, cells].float()).clamp(0.0, gmax)
             n_msn += s[:, cells].float()
             for ch in range(nch):
                 n_sn[:, ch] += s[:, sn[ch]].float().sum(1)
         sn_hz = n_sn / sn_n / (WIN / 1000.0)
+        if stde_on:
+            stde.win = 0
         opened = sn_hz < THRESHOLD                                   # [B, 2]
         if "debug" in o:
             print("SNr каналов", sn_hz.tolist(), "MSN спайков", float(n_msn.sum()), flush=True)
@@ -307,10 +351,13 @@ def main(o: dict) -> None:
             print(f"проба {tr + 1}: верно {float(rr.mean()):.2f} ({per}), SNr {float(sn_hz.mean()):.1f} Гц, "
                   f"{time.time() - t0:.0f} с", flush=True)
             if stde_on:
-                rt = (stde.e_pos / stde.e_neg.clamp(min=1e-9)).tolist()
+                rt = (stde.e_pos.sum(0) / stde.e_neg.sum(0).clamp(min=1e-9)).tolist()
+                rw = (stde.e_pos / stde.e_neg.clamp(min=1e-9)).tolist()
+                sh = (stde.e_neg[1] / stde.e_neg.sum(0).clamp(min=1e-9)).tolist()
                 gm = torch.stack(log["g_mean"][-1:]).view(nch, 2, 3).mean((0, 2)) / g0
-                print(f"  STDE пре→пост/пост→пре: D1 {rt[0]:.2f}, D2 {rt[1]:.2f}; вес/g0: D1 {float(gm[0]):.3f}, "
-                      f"D2 {float(gm[1]):.3f}", flush=True)
+                print(f"  STDE пре→пост/пост→пре: D1 {rt[0]:.2f} (покой {rw[0][0]:.2f}, окно {rw[1][0]:.2f}, доля окна "
+                      f"{sh[0]:.2f}), D2 {rt[1]:.2f} (покой {rw[0][1]:.2f}, окно {rw[1][1]:.2f}, доля окна {sh[1]:.2f}); "
+                      f"вес/g0: D1 {float(gm[0]):.3f}, D2 {float(gm[1]):.3f}", flush=True)
                 stde.e_pos.zero_(); stde.e_neg.zero_()
     hz, op_all = torch.stack(log["msn_hz"]), torch.stack(log["open"])   # [T, B, nch, 2], [T, B, nch]
     for nm_, d2 in (("D1 (Go)", 0), ("D2 (NoGo)", 1)):

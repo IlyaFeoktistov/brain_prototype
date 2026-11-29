@@ -61,12 +61,12 @@ def make_spikes(n, lt, p, c):
 
 
 @njit(cache=True)
-def run(seed, d2, perm_strong, gauss_init, alpha_hi, counts):
+def run(seed, d2, perm_strong, gauss_init, alpha_hi, counts, sal):
     np.random.seed(seed)
     N = 200
     n_strong = 50
     rate_hi, rate_lo = 25.0, 3.0              # alpha_hi (корреляция сильных) — параметр, в коде 0.1
-    half, sal = 1.0, 0.4
+    half = 1.0                        # sal — окно значимости, с (у авторов salience_time 0.4)
     # STDE (make_stde_pars.m)
     tau_pos = tau_neg = 0.02
     tau_el = 0.3
@@ -122,7 +122,7 @@ def run(seed, d2, perm_strong, gauss_init, alpha_hi, counts):
     lh = int(round(half / DT)) + 1      # length(0:dt:half_period)
     ls = int(round(sal / DT)) + 1
     lt = 2 * lh + ls
-    da_time = int(round(1.55 / DT)) - 1  # i == da_time (MATLAB с 1)
+    da_time = int(round((1.15 + sal) / DT)) - 1  # i == da_time (MATLAB с 1): 150 мс после окна, у авторов 1.55 с
     n_tr = 0
     for c_ in counts:
         n_tr += c_
@@ -248,6 +248,7 @@ def main(o: dict) -> None:
     out = o.get("out", "/tmp/gurney/fig7")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     corr = float(o.get("corr", 0.1))                  # s_pattern.alpha_hi в make_stde_pars.m; в тексте статьи корреляции нет
+    sal = float(o.get("sal", 0.4))                    # окно значимости, с (salience_time авторов 0.4)
     counts = tuple(int(x) for x in o.get("counts", ",".join(map(str, COUNTS))).split(","))
     rng = np.random.default_rng(int(o.get("seed", 0)))
     perm = rng.permutation(200)                       # общий для всех MSN канала (make_msns_in_channel.m)
@@ -257,7 +258,7 @@ def main(o: dict) -> None:
         for r in range(runs):
             t0 = time.time()
             g, s, st, sl, ep, en = run(r + 1 + (runs if typ == "D2" else 0), typ == "D2", perm,
-                           rng.standard_normal((3, 200)), corr, counts)
+                           rng.standard_normal((3, 200)), corr, counts, sal)
             G.append(g); S.append(s); ST.append(st)
             print(f"{typ} прогон {r + 1}: спайков на пробу по фазам "
                   + " ".join(f"{s[a:b].mean():.1f}" for a, b in zip(np.cumsum((0,) + counts[:-1]), np.cumsum(counts)))

@@ -23,7 +23,8 @@ task=sir (б3б) — задача sir с одной ячейкой и отлож
 ячейки): S (буква из 4) — только если хранить нечего, I (буква-помеха), R — только если есть что
 вспомнить; ячейка ПФК — регистр-костыль: открыт канал 0 → записана буква пробы, открыт канал 1 →
 выдано содержимое до записи; награда только на R (верно — буква последнего S); дофамин только на R;
-след PBWM — tr += ntr − min(1, |ntr|)·tr у весов входа пробы (Decay 1), обучение по всем следам на R.
+след PBWM — tr += ntr − min(1, |ntr|)·tr у весов входа пробы (Decay 1), обучение по всем следам на R;
+предсказание RW обрезано PredRange 0.02–0.95 как у sir2 (pred=; pred=-1,2 — без обрезки, как до 2026-11-29).
 
 Строки пачки — независимые агенты (свои веса g, V, случайные задачи) на одной сети.
 
@@ -64,7 +65,8 @@ def main(o: dict) -> None:
     torch.manual_seed(seed)
     sir = o.get("task", "ctrl") == "sir"
     nm = int(o.get("nm", 1)) if sir else 1        # полос памяти (у sir2 — 8; вывод k выдаёт память k)
-    nch = 2 * nm                                  # каналы: 0..nm−1 — запись в полосу, nm..2nm−1 — вывод полосы
+    p_lo, p_hi = (float(x) for x in o.get("pred", "0.02,0.95").split(","))   # PredRange RWPred sir2 (task=sir)
+    nch = 2 * nm                                 # каналы: 0..nm−1 — запись в полосу, nm..2nm−1 — вывод полосы
     par = go_nogo_par(json.load(open(os.path.expanduser(o.get("par", PAR)))), nch)
     # расписание входов коры — на всю длину прогона (в выгрузке — до sim_time 2000 мс)
     old_stop = float(par["simu"]["sim_time"])
@@ -101,7 +103,9 @@ def main(o: dict) -> None:
     sn = [torch.arange(net.off["SN"][0] + c, net.off["SN"][1], nch, device=dev) for c in range(nch)]
     sn_n = torch.tensor([len(x) for x in sn], device=dev, dtype=torch.float)
     steps_rest, steps_win = int(round(rest / DT)), int(round(WIN / DT))
-    log = {k: [] for k in ("task", "open", "reward", "da", "g_mean")}
+    log = {k: [] for k in ("task", "open", "reward", "da", "g_mean", "msn_hz")}
+    # частота MSN в окне по каналу и типу: [nch, 2] (D1, D2) — проверка, спайкует ли NoGo в открытом канале
+    grp = torch.stack([(chan == ch) & (is_d2 == d2) for ch in range(nch) for d2 in (False, True)]).float()  # [2nch, nC]
     t0 = time.time()
     # прогрев 1000 мс
     for _ in range(int(round(1000.0 / DT))):
@@ -153,8 +157,13 @@ def main(o: dict) -> None:
             reg = torch.where(opened[:, :nm], letter[:, None], reg)  # запись: открыт канал полосы → буква пробы
             maint = torch.where(task == 0, letter, torch.where(is_r, torch.full_like(maint, -1), maint))
             # дофамин только на R (награда — только на Recall, sir2.go ApplyReward)
-            da = torch.where(is_r, torch.nan_to_num(r) - V[:, 2], torch.zeros_like(V[:, 2]))
-            V[:, 2] += alpha * da
+            # предсказание обрезано PredRange (sir2.go #RWPred: 0.02–0.95, «single most important param! …
+            # need penalty»; leabra rl.go ActFromGRWPred): снизу — ошибка всегда наказывается (DA ≤ −0.02),
+            # сверху — верный ответ всегда подкрепляется (DA ≥ +0.05); у края V не учится дальше (DWtRW)
+            pred = V[:, 2].clamp(p_lo, p_hi)
+            da = torch.where(is_r, torch.nan_to_num(r) - pred, torch.zeros_like(pred))
+            sat = ((V[:, 2] > p_hi) & (da > 0)) | ((V[:, 2] < p_lo) & (da < 0))
+            V[:, 2] += alpha * torch.where(sat, torch.zeros_like(da), da)
             # след PBWM (DWtMatrix, Decay 1): tr += ntr − min(1, |ntr|)·tr — у весов входа этой пробы
             t_old = trace[ar, :, task]
             trace[ar, :, task] = t_old + ntr - ntr.abs().clamp(max=1.0) * t_old
@@ -171,6 +180,7 @@ def main(o: dict) -> None:
             g[ar, :, task] = (g[ar, :, task] + dg).clamp(0.0, gmax)
         log["task"].append(task.cpu()); log["open"].append(opened.cpu()); log["reward"].append(r.cpu())
         log["da"].append(da.cpu())
+        log["msn_hz"].append((n_msn @ grp.T / grp.sum(1) / (WIN / 1000.0)).view(B, nch, 2).cpu())
         log["g_mean"].append(torch.stack([g[:, (chan == ch) & (is_d2 == d2), :].mean((0, 1)) for ch in range(nch)
                                           for d2 in (False, True)]).cpu())
         if (tr + 1) % 10 == 0:
@@ -185,6 +195,12 @@ def main(o: dict) -> None:
                 per = " ".join(f"{TASKS[k]} {float(rw[tk == k].mean()):.2f}" for k in range(3))
             print(f"проба {tr + 1}: верно {float(rr.mean()):.2f} ({per}), SNr {float(sn_hz.mean()):.1f} Гц, "
                   f"{time.time() - t0:.0f} с", flush=True)
+    hz, op_all = torch.stack(log["msn_hz"]), torch.stack(log["open"])   # [T, B, nch, 2], [T, B, nch]
+    for nm_, d2 in (("D1 (Go)", 0), ("D2 (NoGo)", 1)):
+        h = hz[..., d2]
+        print(f"MSN {nm_} в окне: открытый канал {float(h[op_all].mean()):.2f} Гц, "
+              f"закрытый {float(h[~op_all].mean()):.2f} Гц; доля проб, где группа молчит "
+              f"в открытом {float((h[op_all] == 0).float().mean()):.2f}", flush=True)
     if "sweep" in o:
         op = torch.stack(log["open"]).float().mean(0)   # [B, 2]
         for b in range(B):

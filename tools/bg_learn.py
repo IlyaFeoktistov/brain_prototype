@@ -264,7 +264,9 @@ def main(o: dict) -> None:
               f"{int(thal.nfib[~is_d2][0])}/{int(thal.nfib[is_d2][0])}, вес спайка × {bg_thal.PRQ:.2f}, "
               f"τ_rec {bg_thal.TAU_REC:.1f} мс", flush=True)
     steps_rest, steps_win = int(round(rest / DT)), int(round(WIN / DT))
-    log = {k: [] for k in ("task", "open", "reward", "da", "g_mean", "msn_hz", "credit")}
+    log = {k: [] for k in ("task", "open", "reward", "da", "g_mean", "msn_hz", "credit", "g_da", "g_agent")}
+    dlog = o.get("dlog", "0") == "1"
+    DA_SPAN = int(round(100.0 / DT))          # окно действия фазического DA (τ 20 мс → 5τ)
     # частота MSN в окне по каналу и типу: [nch, 2] (D1, D2) — проверка, спайкует ли NoGo в открытом канале
     grp = torch.stack([(chan == ch) & (is_d2 == d2) for ch in range(nch) for d2 in (False, True)]).float()  # [2nch, nC]
     # развёртка во времени (psth=1): бины 10 мс — D1/D2 по каналам (сумма спайков), SNr, Pf; начала окон
@@ -296,6 +298,14 @@ def main(o: dict) -> None:
             if stde_on and tr > 0 and "sweep" not in o:
                 g = stde.step(g, c3, s[:, cells].float(),
                               phi_due if j == DA_DELAY else None).clamp(0.0, gmax)
+            if dlog and stde_on and tr > 0 and j in (DA_DELAY, DA_DELAY + DA_SPAN):
+                # разложение (dlog=1): вес групп [B, 2nch, 3] перед фазическим DA и через 100 мс после
+                gm_ = torch.stack([g[:, (chan == ch) & (is_d2 == d2), :].mean(1) for ch in range(nch)
+                                   for d2 in (False, True)], 1)
+                if j == DA_DELAY:
+                    g_before = gm_
+                else:
+                    log["g_da"].append((gm_ - g_before).cpu())
             if stde_on and tr > 0 and j == DA_DELAY:
                 # кредит в момент дофамина: пригодности (пре→пост, пост→пре) синапсов задачи прошлой пробы,
                 # среднее по клеткам D1/D2 канала [B, 2nch] — сравнение открытого и закрытого канала
@@ -399,6 +409,9 @@ def main(o: dict) -> None:
         log["msn_hz"].append((n_msn @ grp.T / grp.sum(1) / (WIN / 1000.0)).view(B, nch, 2).cpu())
         log["g_mean"].append(torch.stack([g[:, (chan == ch) & (is_d2 == d2), :].mean((0, 1)) for ch in range(nch)
                                           for d2 in (False, True)]).cpu())
+        if dlog:
+            log["g_agent"].append(torch.stack([g[:, (chan == ch) & (is_d2 == d2), :].mean(1) for ch in range(nch)
+                                               for d2 in (False, True)], 1).cpu())     # [B, 2nch, 3]
         if (tr + 1) % 10 == 0:
             rr = torch.stack(log["reward"][-10:]).mean(0)
             tk = torch.stack(log["task"][-10:]); rw = torch.stack(log["reward"][-10:])

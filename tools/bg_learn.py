@@ -159,7 +159,8 @@ def main(o: dict) -> None:
     cut = 3.0 * (BG_SYN / 25.0) * g0 if task_bg else 0.0
     # таламус каналов (thal=1, tools/bg_thal.py): вход Pf на MSN — часть глутаматного фона Lindahl; вычет —
     # вклад Pf при частоте покоя 3.66 Гц: волокна · частота · вес спайка (в долях коркового) / фон узла
-    thal_on = o.get("thal", "0") == "1"
+    thal_on = o.get("thal", "0") in ("1", "open")
+    thal_open = o.get("thal", "0") == "open"
     keep = {}
     for inp, d2 in (("C1", False), ("C2", True)):
         r0 = float(par["node"][inp]["rate"])
@@ -243,6 +244,8 @@ def main(o: dict) -> None:
                 psth["acc"] = torch.zeros_like(psth["acc"])
         if thal_on:
             out = thal.step(s_)
+            if thal_open:   # разомкнутая петля (thal=open): MSN агента b получают Pf агента b−1 — та же статистика
+                out = out.roll(1, dims=0)
             slot = (net.k + DELAY_STEPS) % net.D
             net.ring[slot, 0][:, cells] += (w_ampa * th_w * out).to(net.ring.dtype)
             net.ring[slot, 1][:, cells] += (w_nmda * th_w * bg_thal.NMDA_X * out).to(net.ring.dtype)
@@ -261,7 +264,7 @@ def main(o: dict) -> None:
               f"{int(thal.nfib[~is_d2][0])}/{int(thal.nfib[is_d2][0])}, вес спайка × {bg_thal.PRQ:.2f}, "
               f"τ_rec {bg_thal.TAU_REC:.1f} мс", flush=True)
     steps_rest, steps_win = int(round(rest / DT)), int(round(WIN / DT))
-    log = {k: [] for k in ("task", "open", "reward", "da", "g_mean", "msn_hz")}
+    log = {k: [] for k in ("task", "open", "reward", "da", "g_mean", "msn_hz", "credit")}
     # частота MSN в окне по каналу и типу: [nch, 2] (D1, D2) — проверка, спайкует ли NoGo в открытом канале
     grp = torch.stack([(chan == ch) & (is_d2 == d2) for ch in range(nch) for d2 in (False, True)]).float()  # [2nch, nC]
     # развёртка во времени (psth=1): бины 10 мс — D1/D2 по каналам (сумма спайков), SNr, Pf; начала окон
@@ -293,6 +296,12 @@ def main(o: dict) -> None:
             if stde_on and tr > 0 and "sweep" not in o:
                 g = stde.step(g, c3, s[:, cells].float(),
                               phi_due if j == DA_DELAY else None).clamp(0.0, gmax)
+            if stde_on and tr > 0 and j == DA_DELAY:
+                # кредит в момент дофамина: пригодности (пре→пост, пост→пре) синапсов задачи прошлой пробы,
+                # среднее по клеткам D1/D2 канала [B, 2nch] — сравнение открытого и закрытого канала
+                ep = stde.pos[ar, :, task] @ grp.T / grp.sum(1)
+                en = stde.neg[ar, :, task] @ grp.T / grp.sum(1)
+                log["credit"].append(torch.stack([ep, en], 0).cpu())
         if sir:
             # среда sir (sir2_env.go StepSIR, одна ячейка): S — только если хранить нечего, R — только если есть
             allowed = torch.stack([maint < 0, torch.ones_like(maint, dtype=torch.bool), maint >= 0], 1).float()
@@ -431,7 +440,7 @@ def main(o: dict) -> None:
     out = o.get("out")
     if out:
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-        torch.save({k: torch.stack(v) for k, v in log.items()} | {"opts": o}, out + ".pt")
+        torch.save({k: torch.stack(v) for k, v in log.items() if v} | {"opts": o}, out + ".pt")
         if psth["on"]:
             torch.save({"bins": torch.stack(psth["bins"]), "win": psth["win"], "bin_ms": 10.0, "nch": nch,
                         "n_grp": grp.sum(1).cpu(), "sn_n": sn_n.cpu(), "thal_n": thal.n if thal_on else 0},

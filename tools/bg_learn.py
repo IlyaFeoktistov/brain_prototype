@@ -157,6 +157,30 @@ class STDE:
         return g + self.scale[:, None] * (self.pos * kp[:, :, None] + self.neg * kn[:, :, None])
 
 
+def msn_channels(par: dict, keep: dict, nch: int, B: int, seed: int, dev: str):
+    """Сеть Lindahl (осциллирующий режим) и MSN каналов: D1 (M1) и D2 (M2), канал c — каждая nch-я клетка.
+    keep — доля фона коры C1/C2, оставленная сети (остальное подают входы задач/Pf); base — исходный фон."""
+    par = oscillating(par, par["tuning"]["upp"], par["tuning"]["state"])
+    net = Net(par, seed, dev, 10, B=B, compile_=True, fp32=True)
+    # MSN каналов: D1 (M1) и D2 (M2), набор c — каждая вторая клетка
+    cells, base, w_ampa, w_nmda, chan, is_d2 = [], [], [], [], [], []
+    for pop, inp in (("M1", "C1"), ("M2", "C2")):
+        a, z = net.off[pop]
+        ca, cn = par["conn"][f"{inp}_{pop}_ampa"], par["conn"][f"{inp}_{pop}_nmda"]
+        idx = torch.arange(a, z)
+        cells.append(idx)
+        r_in = float(par["node"][inp]["rate"]) / keep[inp]   # исходный фон коры
+        base.append(torch.full((z - a,), r_in))
+        w_ampa.append(torch.full((z - a,), float(ca["weight"]["params"])))
+        w_nmda.append(torch.full((z - a,), float(cn["weight"]["params"])))
+        chan.append(torch.arange(z - a) % nch)
+        is_d2.append(torch.full((z - a,), pop == "M2"))
+    cells, base = torch.cat(cells).to(dev), torch.cat(base).to(dev)
+    w_ampa, w_nmda = torch.cat(w_ampa).to(dev), torch.cat(w_nmda).to(dev)
+    chan, is_d2 = torch.cat(chan).to(dev), torch.cat(is_d2).to(dev)
+    return net, cells, base, w_ampa, w_nmda, chan, is_d2
+
+
 def main(o: dict) -> None:
     dev = o.get("device", "cuda")
     seed = int(o.get("seed", 1))
@@ -201,24 +225,7 @@ def main(o: dict) -> None:
         par["node"][inp]["rate"] = r0 * keep[inp]
     if thal_on:
         print(f"таламус Pf: фон коры C1 × {keep['C1']:.3f}, C2 × {keep['C2']:.3f} (задачи и Pf)", flush=True)
-    par = oscillating(par, par["tuning"]["upp"], par["tuning"]["state"])
-    net = Net(par, seed, dev, 10, B=B, compile_=True, fp32=True)
-    # MSN каналов: D1 (M1) и D2 (M2), набор c — каждая вторая клетка
-    cells, base, w_ampa, w_nmda, chan, is_d2 = [], [], [], [], [], []
-    for pop, inp in (("M1", "C1"), ("M2", "C2")):
-        a, z = net.off[pop]
-        ca, cn = par["conn"][f"{inp}_{pop}_ampa"], par["conn"][f"{inp}_{pop}_nmda"]
-        idx = torch.arange(a, z)
-        cells.append(idx)
-        r_in = float(par["node"][inp]["rate"]) / keep[inp]   # исходный фон коры
-        base.append(torch.full((z - a,), r_in))
-        w_ampa.append(torch.full((z - a,), float(ca["weight"]["params"])))
-        w_nmda.append(torch.full((z - a,), float(cn["weight"]["params"])))
-        chan.append(torch.arange(z - a) % nch)
-        is_d2.append(torch.full((z - a,), pop == "M2"))
-    cells, base = torch.cat(cells).to(dev), torch.cat(base).to(dev)
-    w_ampa, w_nmda = torch.cat(w_ampa).to(dev), torch.cat(w_nmda).to(dev)
-    chan, is_d2 = torch.cat(chan).to(dev), torch.cat(is_d2).to(dev)
+    net, cells, base, w_ampa, w_nmda, chan, is_d2 = msn_channels(par, keep, nch, B, seed, dev)
     nC = cells.numel()
     gen = torch.Generator(device="cpu").manual_seed(seed + 1000)
     g = (g0 * 2 * torch.rand(B, nC, 3, generator=gen)).to(dev)      # начальный разброс 0..2·g0

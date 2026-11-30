@@ -58,7 +58,11 @@ def main(o: dict) -> None:
     gmax = float(o.get("gmax", 2.0))
     p_lo, p_hi = (float(x) for x in o.get("pred", "0.02,0.95").split(","))
     torch.manual_seed(seed)
-    F, nch = 2 + P, 2 * P
+    # gates=2 (по умолчанию): BG решает «писать сейчас / читать сейчас» (каналы 0/1, признаки «слово /
+    # повторяю»), позицию выбирает счётчик (ячейки позиции → реле MD позиции, шаг 4а); gates=pos — каналы
+    # «запись k / чтение k» и признак позиции (первый вариант: не учится — PBWM_TRANSFER б4а)
+    by_pos = o.get("gates", "2") == "pos"
+    F, nch = (2 + P, 2 * P) if by_pos else (2, 2)
     par = go_nogo_par(json.load(open(os.path.expanduser(o.get("par", PAR)))), nch)
     old_stop = float(par["simu"]["sim_time"])
     warm = float(o.get("warm", 1000.0))
@@ -106,7 +110,8 @@ def main(o: dict) -> None:
             net.step()
         x = torch.zeros(B, F, device=dev)
         x[ar, phase] = 1.0                                     # 0 — «пришло слово», 1 — «повторяю»
-        x[ar, 2 + step] = 1.0                                  # позиция счётчика
+        if by_pos:
+            x[ar, 2 + step] = 1.0                              # позиция счётчика
         word = phrase[ar, step]
         rate = base[None, :] * (g * x[:, None, :]).sum(-1)    # [B, nC], Гц
         lam = rate * (DT * 1e-3)
@@ -123,18 +128,26 @@ def main(o: dict) -> None:
                 n_sn[:, ch] += s[:, sn[ch]].float().sum(1)
         sn_hz = n_sn / sn_n / (WIN / 1000.0)
         opened = sn_hz < THRESHOLD                            # [B, 2P]
-        o_w, o_r = opened[:, :P], opened[:, P:]
         is_read = phase == 1
-        # чтение: выданное — содержимое открытых ячеек до записи этой пробы
+        if by_pos:
+            o_w, o_r = opened[:, :P], opened[:, P:]
+        else:   # счётчик адресует открытые ворота в позицию step
+            at = torch.nn.functional.one_hot(step, P).bool()
+            o_w, o_r = at & opened[:, :1], at & opened[:, 1:]
+        # чтение: выданное — содержимое открытых ячеек до записи этой пробы; верно — хоть одно и все = слову
         agree = ((reg == word[:, None]) | ~o_r).all(1)
         good = o_r.any(1) & agree
-        r = torch.where(is_read, good.float(), torch.full((B,), float("nan"), device=dev))
+        # на записи учитель слышит лишнее слово (gates=2): заговорил во время фразы — ошибка (r 0), молчал — нет
+        # события награды; в первом варианте (gates=pos) награда только на чтении
+        spoke = o_r.any(1) & ~is_read & (not by_pos)
+        r = torch.where(is_read, good.float(), torch.where(spoke, 0.0, float("nan")))
+        rew = is_read | spoke
         # запись: открытый канал записи кладёт слово пробы (на чтении слова нет — ячейка стирается)
         reg = torch.where(o_w, torch.where(is_read, -1, word)[:, None], reg)
         pred = V.clamp(p_lo, p_hi)
-        da = torch.where(is_read, torch.nan_to_num(r) - pred, torch.zeros_like(pred))
+        da = torch.where(rew, torch.nan_to_num(r) - pred, torch.zeros_like(pred))
         sat = ((V > p_hi) & (da > 0)) | ((V < p_lo) & (da < 0))
-        V += alpha * torch.where(sat & is_read, torch.zeros_like(da), da)
+        V += alpha * torch.where(sat, torch.zeros_like(da), da)
         gate_sign = torch.where(opened[:, chan], 1.0, -0.7)
         ntr = gate_sign * n_msn                                # [B, nC]
         xa = x[:, None, :]
@@ -163,15 +176,22 @@ def main(o: dict) -> None:
 
 
 def rates(log: dict, P: int, n: int | None = None) -> dict:
-    """Доли открытий за последние n проб: нужный канал / чужой той же группы / канал другой группы."""
+    """Доли открытий за последние n проб. gates=pos (2P каналов): нужный канал / чужой той же группы /
+    канал другой группы; gates=2: «писать» и «читать» на событиях записи и чтения."""
     sl = slice(-n, None) if n else slice(None)
     ph, pos = torch.stack(log["phase"][sl]), torch.stack(log["pos"][sl])
-    op = torch.stack(log["open"][sl]).float()                 # [T, B, 2P]
+    op = torch.stack(log["open"][sl]).float()                 # [T, B, nch]
     rw = torch.stack(log["reward"][sl])
+    res = {"верно": float(torch.nanmean(rw[ph == 1]))}
+    if op.shape[2] == 2:
+        for k, nm in ((0, "зап"), (1, "чт")):
+            m = ph == k
+            res[f"{nm}: писать"] = float(op[..., 0][m].mean())
+            res[f"{nm}: читать"] = float(op[..., 1][m].mean())
+        return res
     own = op.gather(2, (pos + ph * P)[..., None]).squeeze(2)  # нужный канал
     grp_sum = torch.where(ph[..., None] == 0, op[..., :P], op[..., P:]).sum(2)
     oth_sum = torch.where(ph[..., None] == 0, op[..., P:], op[..., :P]).sum(2)
-    res = {"верно": float(torch.nanmean(rw))}
     for k, nm in ((0, "зап"), (1, "чт")):
         m = ph == k
         res[f"{nm}: свой"] = float(own[m].mean())
@@ -189,7 +209,9 @@ def plot(out: str) -> None:
     P = int(d["opts"].get("p", 3))
     T = d["phase"].shape[0]
     W = 20
-    keys = ["верно", "зап: свой", "зап: чужой", "зап: др.", "чт: свой", "чт: чужой", "чт: др."]
+    lg0 = {k: list(d[k]) for k in ("phase", "pos", "open", "reward")}
+    keys = list(rates(lg0, P).keys())
+    half = (len(keys) - 1) // 2
     ys = {k: [] for k in keys}
     xs = []
     lg = {k: list(d[k]) for k in ("phase", "pos", "open", "reward")}
@@ -202,10 +224,10 @@ def plot(out: str) -> None:
     fig, ax = plt.subplots(3, 1, figsize=(10, 9), sharex=True)
     ax[0].plot(xs, ys["верно"], color=COLORS[0])
     ax[0].set_ylabel(f"верно на чтении (окно {W} проб)"); ax[0].set_ylim(0, 1)
-    for i, k in enumerate(keys[1:4]):
+    for i, k in enumerate(keys[1:1 + half]):
         ax[1].plot(xs, ys[k], color=COLORS[i], label=k)
     ax[1].set_ylabel("открыт, события записи"); ax[1].legend(fontsize=8); ax[1].set_ylim(0, 1)
-    for i, k in enumerate(keys[4:]):
+    for i, k in enumerate(keys[1 + half:]):
         ax[2].plot(xs, ys[k], color=COLORS[i], label=k)
     ax[2].set_ylabel("открыт, события чтения"); ax[2].legend(fontsize=8); ax[2].set_ylim(0, 1)
     ax[2].set_xlabel("проба")

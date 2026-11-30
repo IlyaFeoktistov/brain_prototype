@@ -53,8 +53,6 @@ def main(o: dict) -> None:
     rest = float(o.get("rest", 300.0))
     lr = float(o.get("lr", 0.02))
     alpha = float(o.get("alpha", 0.1))
-    # g0 на признак: на пробе активны два признака — суммарный вход в начале как у sir с одним (g0 0.4)
-    g0 = float(o.get("g0", 0.2))
     gmax = float(o.get("gmax", 2.0))
     p_lo, p_hi = (float(x) for x in o.get("pred", "0.02,0.95").split(","))
     torch.manual_seed(seed)
@@ -63,6 +61,10 @@ def main(o: dict) -> None:
     # «запись k / чтение k» и признак позиции (первый вариант: не учится — PBWM_TRANSFER б4а)
     by_pos = o.get("gates", "2") == "pos"
     F, nch = (2 + P, 2 * P) if by_pos else (2, 2)
+    # g0 на признак: суммарный вход в начале пробы как у sir с одним признаком (g0 0.4, б3а). gates=2 — на
+    # пробе активен один признак → 0.4; gates=pos — два (задача + позиция) → 0.2. При 0.2 и gates=2 ворота
+    # не открываются ни разу за 120 проб (SNr 24 Гц, 2026-11-30).
+    g0 = float(o.get("g0", 0.2 if by_pos else 0.4))
     par = go_nogo_par(json.load(open(os.path.expanduser(o.get("par", PAR)))), nch)
     old_stop = float(par["simu"]["sim_time"])
     warm = float(o.get("warm", 1000.0))

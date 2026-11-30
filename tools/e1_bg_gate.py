@@ -38,15 +38,20 @@ WORDS = "АБВГД"
 class Gates:
     """Ворота BG Lindahl на 2 канала с выученными весами входов g [B, nC, 2] (признаки «слово», «повторяю»)."""
 
-    def __init__(self, gfile: str, B: int, seed: int, dev: str, warm: float = 1000.0, rest: float = 300.0):
+    def __init__(self, gfile: str, B: int, seed: int, dev: str, n_dec: int, warm: float = 1000.0,
+                 rest: float = 300.0):
         d = torch.load(gfile, weights_only=False)
         o = d["opts"]
         par = go_nogo_par(json.load(open(os.path.expanduser(o.get("par", PAR)))), 2)
-        par["simu"]["sim_time"] = 1e9   # входы коры — на весь прогон
+        # Входы коры — ровно на время BG: прогрев + n_dec проб (покой + окно), как в bg_phrase. Не «с запасом»:
+        # oscillating() (bg_tune) режет фон на полупериоды ритма по всему sim_time — при 1e9 мс ~4e7 генераторов
+        # на вход, ~20 ГБ ОЗУ, WSL падал по OOM (2026-11-30).
+        old_stop = float(par["simu"]["sim_time"])
+        par["simu"]["sim_time"] = warm + n_dec * (rest + WIN) + 100.0
         for nd in par["node"].values():
             for st in nd.get("spike_setup") or []:
-                if st.get("t_stop") is not None:
-                    st["t_stop"] = 1e9
+                if st.get("t_stop") is not None and float(st["t_stop"]) == old_stop:
+                    st["t_stop"] = par["simu"]["sim_time"]
         self.net, self.cells, self.base, self.w_ampa, self.w_nmda, self.chan, self.is_d2 = msn_channels(
             par, {"C1": 1.0, "C2": 1.0}, 2, B, seed, dev)
         assert torch.equal(self.chan.cpu(), d["chan"]) and torch.equal(self.is_d2.cpu(), d["is_d2"]), "раскладка клеток"
@@ -73,6 +78,7 @@ class Gates:
             for ch in range(2):
                 n_sn[:, ch] += s[:, self.sn[ch]].float().sum(1)
         hz = n_sn / torch.tensor([len(x) for x in self.sn], device=self.dev) / (WIN / 1000.0)
+        self.last_hz = hz
         return hz < THRESHOLD
 
 
@@ -83,8 +89,29 @@ def main(o: dict) -> None:
     torch.manual_seed(seed)
     gen = torch.Generator().manual_seed(seed)
     t0 = time.time()
-    gates = Gates(o["g"], B, seed, dev)
+    gates = Gates(o["g"], B, seed, dev, n_dec=(LMAX + REPEATS * READS) * int(o.get("bg_only", 1)),
+                  warm=float(o.get("warm", 1000.0)))   # проба BG — в начале каждого периода
     print(f"ворота BG готовы за {time.time() - t0:.0f} с", flush=True)
+    if "bg_only" in o:   # замер ворот без E1: та же последовательность проб, n фраз подряд (без пластичности)
+        n_ph = int(o["bg_only"])
+        length = torch.where(torch.arange(B, device=dev) % 2 == 0, LMAX, LMAX - 1)
+        seq = [("w", i) for i in range(LMAX)] + [("r", k) for _ in range(REPEATS) for k in range(READS)]
+        for f in range(n_ph):
+            row_w, row_r, hz_all = [], [], []
+            for kind, i in seq:
+                word_on = torch.full((B,), kind == "w", device=dev) & (torch.tensor(i if kind == "w" else 0) < length)
+                x = torch.stack([word_on.float(), torch.full((B,), float(kind == "r"), device=dev)], 1)
+                op = gates.decide(x).float()
+                hz_all.append(gates.last_hz)
+                if kind == "w":
+                    m = i < length
+                    row_w.append(f"сл{i + 1} писать {float(op[m, 0].mean()):.2f} читать {float(op[m, 1].mean()):.2f}")
+                else:
+                    row_r.append(op)
+            r = torch.stack(row_r)
+            print(f"фраза {f + 1}: " + ", ".join(row_w) + f"; «повторяю»: писать {float(r[..., 0].mean()):.2f}, "
+                  f"читать {float(r[..., 1].mean()):.2f}; SNr {float(torch.stack(hz_all).mean()):.1f} Гц", flush=True)
+        return
     phrase = torch.randint(0, P, (B, LMAX), generator=gen).to(dev)
     length = torch.where(torch.arange(B, device=dev) % 2 == 0, LMAX, LMAX - 1)
     net = E1Net(LMAX, s_mode="gate", B=B, dev=dev)

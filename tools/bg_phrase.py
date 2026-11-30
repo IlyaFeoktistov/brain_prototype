@@ -179,6 +179,9 @@ def main(o: dict) -> None:
     if out:
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
         torch.save({k: torch.stack(v) for k, v in log.items()} | {"opts": o}, out + ".pt")
+        # выученные веса входов (для ворот E1, tools/e1_bg_gate.py): g [B, nC, F] и раскладка клеток
+        torch.save({"g": g.cpu(), "chan": chan.cpu(), "is_d2": is_d2.cpu(), "base": base.cpu(), "opts": o},
+                   out + "_g.pt")
         plot(out)
 
 

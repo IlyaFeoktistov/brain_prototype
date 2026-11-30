@@ -111,7 +111,10 @@ class E1Net:
         ph = t - p0 if t >= p0 else -1.0
         in_period = 0 <= ph < T
         win_r = any(rs + 150.0 <= t < rs + 400.0 + READS * T for rs in self.rec_starts)
-        task_on = self.r_enable & (self.r_mode == "task") & win_r
+        if self.r_mode == "gate":   # ворота чтения BG (tools/e1_bg_gate.py): r_enable — решение BG на период
+            task_on = self.r_enable & in_period
+        else:
+            task_on = self.r_enable & (self.r_mode == "task") & win_r
         self.task_on = task_on
         tc = torch.poisson(torch.where(task_on, 40.0, 2.0) * NWORD * 1e-3 * DT)
         de_c = di_c = de_n = di_n = None
@@ -130,7 +133,10 @@ class E1Net:
         if self.s_mode == "sum":
             self.bg_w.step(pos, wc.sum(1))
         else:
-            s_on = self.s_enable & (self.s_mode == "task") & (kind == "w" and 0 <= ph < S_WIN)
+            if self.s_mode == "gate":   # ворота записи BG: s_enable — решение BG на период, окно — такт S_WIN
+                s_on = self.s_enable & (0 <= ph < S_WIN)
+            else:
+                s_on = self.s_enable & (self.s_mode == "task") & (kind == "w" and 0 <= ph < S_WIN)
             self.s_on = s_on
             self.bg_w.step(pos, torch.poisson(torch.where(s_on, 40.0, 2.0) * NWORD * 1e-3 * DT))
         self.bg_r.step(pos, tc)

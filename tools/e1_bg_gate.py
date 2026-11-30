@@ -90,7 +90,7 @@ def main(o: dict) -> None:
     gen = torch.Generator().manual_seed(seed)
     t0 = time.time()
     gates = Gates(o["g"], B, seed, dev, n_dec=(LMAX + REPEATS * READS) * int(o.get("bg_only", 1)),
-                  warm=float(o.get("warm", 1000.0)))   # проба BG — в начале каждого периода
+                  warm=float(o.get("warm", 1000.0)), rest=float(o.get("rest", 300.0)))   # проба BG — в начале каждого периода
     print(f"ворота BG готовы за {time.time() - t0:.0f} с", flush=True)
     if "bg_only" in o:   # замер ворот без E1: та же последовательность проб, n фраз подряд (без пластичности)
         n_ph = int(o["bg_only"])

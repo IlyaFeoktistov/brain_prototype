@@ -79,7 +79,8 @@ class STDE:
     G_MEAN_AUTH = 0.4 * 6.8687 / 6.0
     RATE_SYN = 25.0
 
-    def __init__(self, B: int, nC: int, is_d2: torch.Tensor, rate_pre: torch.Tensor, g0: float, dt_s: float, dev):
+    def __init__(self, B: int, nC: int, is_d2: torch.Tensor, rate_pre: torch.Tensor, g0: float, dt_s: float, dev,
+                 tonic0: bool = False):
         self.dt = dt_s
         sh = (B, nC, 3)
         self.s_pos, self.pos, self.neg = (torch.zeros(sh, device=dev) for _ in range(3))
@@ -88,6 +89,16 @@ class STDE:
         pick = lambda tab, j: torch.where(is_d2, tab[True][j], tab[False][j]).to(dev)
         self.kp_hi, self.kp_lo, self.kn_hi, self.kn_lo = (pick(self.K_HAT, j) for j in range(4))
         self.rho, self.theta, self.nkmax = (pick(self.NK, j) for j in range(3))
+        # tonic0 (приближение под флагом, ISSUES 45): вес меняется только при отклонении DA от тоники —
+        # коэффициенты k̂(DA) − k̂(тоника). На тонике Δg = 0 точно, при скачке/провале — разность ядер Gurney.
+        # Опора: PBWM (след переводится в вес только дофамином на R, README sir2), TELOS (ур. 52–54: каждое
+        # слагаемое × скачок или провал), Yagishita 2014 (LTP только с DA ≤ ~1 с после STDP). Против: Fisher
+        # 2017 in vivo — пара без подкрепления даёт слабую депрессию (у авторов Gurney она и есть на тонике).
+        self.kp0 = self.kn0 = 0.0
+        if tonic0:
+            a0 = self._alpha(torch.full((1, 1), self.DA_TONIC, device=dev))
+            self.kp0 = a0 * self.kp_hi + (1 - a0) * self.kp_lo          # [1, nC]
+            self.kn0 = a0 * self.kn_hi + (1 - a0) * self.kn_lo
         self.scale = self.LR * dt_s * (g0 / self.G_MEAN_AUTH) / (rate_pre / self.RATE_SYN)   # [nC]
         # диагностика: суммарные вклады в пригодности «пре→пост» и «пост→пре» по типу [D1, D2]
         # (у авторов на тонике равновесие D1 при отношении ≈ 1.5: k̂_pos 0.21, k̂_neg −0.32 при DA 3)
@@ -95,6 +106,11 @@ class STDE:
         self.e_pos = torch.zeros(2, 2, device=dev)    # [покой/окно, D1/D2]
         self.e_neg = torch.zeros(2, 2, device=dev)
         self.win = 0                                   # 1 — идёт окно пробы
+
+    def _alpha(self, da: torch.Tensor) -> torch.Tensor:
+        """Доля «высокого DA» Нака–Раштон авторов: α = min(1, NK_max·d^ρ / (d^ρ + θ^ρ))."""
+        nk = da.clamp(min=0.0) ** self.rho
+        return (self.nkmax * nk / (nk + self.theta ** self.rho)).clamp(max=1.0)
 
     def step(self, g: torch.Tensor, p3: torch.Tensor | None, post: torch.Tensor,
              phi: torch.Tensor | None = None) -> torch.Tensor:
@@ -117,11 +133,9 @@ class STDE:
         if phi is not None:
             self.da = self.da + phi
         self.da = self.da - self.da * (self.dt / self.TAU_PHI) + self.DA_TONIC * (self.dt / self.TAU_PHI)
-        d = self.da.clamp(min=0.0)[:, None]
-        nk = d ** self.rho
-        a = (self.nkmax * nk / (nk + self.theta ** self.rho)).clamp(max=1.0)      # [B, nC]
-        kp = a * self.kp_hi + (1 - a) * self.kp_lo
-        kn = a * self.kn_hi + (1 - a) * self.kn_lo
+        a = self._alpha(self.da[:, None])                                        # [B, nC]
+        kp = a * self.kp_hi + (1 - a) * self.kp_lo - self.kp0
+        kn = a * self.kn_hi + (1 - a) * self.kn_lo - self.kn0
         return g + self.scale[:, None] * (self.pos * kp[:, :, None] + self.neg * kn[:, :, None])
 
 
@@ -214,7 +228,7 @@ def main(o: dict) -> None:
         pre = float(o.get("pre", g0))
         gmax = float(o.get("gmax", 5.0 * g0))
         rate_pre = base * pre
-        stde = STDE(B, nC, is_d2, rate_pre, g0, DT * 1e-3, dev)
+        stde = STDE(B, nC, is_d2, rate_pre, g0, DT * 1e-3, dev, tonic0=o.get("tonic0", "0") == "1")
         lam_task = rate_pre[None, :] * (DT * 1e-3)
         lam_bg = (rate_pre * (BG_SYN / STDE.RATE_SYN) * (DT * 1e-3))[None, :, None].expand(B, nC, 3)
         if task_bg:

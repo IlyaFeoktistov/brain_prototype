@@ -1,0 +1,221 @@
+"""
+б4а (docs/CHAT_PLAN.md шаг 4, PBWM_TRANSFER): учатся ли ворота BG управлению E1 — писать слово в текущую
+позицию, когда пришло слово, и читать текущую позицию, когда идёт «повторяю», — без сигналов учителя S/R.
+Правило — временное PBWM (ISSUES 48): след + метка «открыт/нет», RW-дофамин на событиях чтения.
+
+Сеть — BG Lindahl & Hellgren Kotaleski 2016 (bg_learn.msn_channels), каналы: 0..P−1 — запись позиции k,
+P..2P−1 — чтение позиции k. Вход Matrix (у PBWM — CtrlInput; в E1 — популяции коры и счётчик позиции):
+признаки F = 2 + P — «пришло слово», «повторяю» (состояние задачи после «повтори»), позиция k (счётчик E1).
+MSN i получает пуассон с частотой фон_i · Σ_f x_f · g[b, i, f] — сумма входов активных признаков (как
+сумма входов Matrix у PBWM); g учится.
+
+Эпизод: фраза из L ∈ {2, …, P} слов (буквы из 4); событие записи t: признаки {слово, позиция t}; затем
+события чтения t: {повторяю, позиция t}. Проба = покой rest + окно 100 мс, канал открыт — SNr < 14 Гц.
+  - запись: открытый канал записи k кладёт слово пробы в ячейку k (регистр-костыль, как в sir);
+  - чтение: открытые каналы чтения выдают содержимое своих ячеек; верно — открыт хоть один и все выданные
+    = слово фразы на позиции t; награда на каждом слове ответа (учитель слышит каждое слово — допущение;
+    в sir2 награда на каждом Recall);
+  - дофамин RW только на чтении, предсказание обрезано PredRange 0.02–0.95 (sir2);
+  - след PBWM (DWtMatrix, Decay 1): tr += x_f·(ntr − min(1, |ntr|)·tr), метка ntr = ±спайки MSN в окне
+    (+ открылся канал клетки, −0.7 — нет), Δg = lr·DA·знак·tr, у D2 знак DA обращён, GateNoGoPosLR 0.1.
+Ячейки между эпизодами не стираются (старое содержимое — источник ошибок, как в sir).
+
+    PYTHONPATH=tools:. .venv/bin/python tools/bg_phrase.py trials=200 B=32 seed=1 out=/tmp/bgl/phr_s1
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import torch
+
+from bg_learn import DELAY_STEPS, PAR, THRESHOLD, WIN, msn_channels
+from bg_lindahl import DT
+from bg_select import go_nogo_par
+from plots import COLORS, INK, _style
+
+NLET = 4
+
+
+def main(o: dict) -> None:
+    dev = o.get("device", "cuda")
+    seed = int(o.get("seed", 1))
+    B = int(o.get("B", 32))
+    P = int(o.get("p", 3))
+    trials = int(o.get("trials", 200))
+    rest = float(o.get("rest", 300.0))
+    lr = float(o.get("lr", 0.02))
+    alpha = float(o.get("alpha", 0.1))
+    # g0 на признак: на пробе активны два признака — суммарный вход в начале как у sir с одним (g0 0.4)
+    g0 = float(o.get("g0", 0.2))
+    gmax = float(o.get("gmax", 2.0))
+    p_lo, p_hi = (float(x) for x in o.get("pred", "0.02,0.95").split(","))
+    torch.manual_seed(seed)
+    F, nch = 2 + P, 2 * P
+    par = go_nogo_par(json.load(open(os.path.expanduser(o.get("par", PAR)))), nch)
+    old_stop = float(par["simu"]["sim_time"])
+    warm = float(o.get("warm", 1000.0))
+    par["simu"]["sim_time"] = warm + trials * (rest + WIN) + 100.0
+    for nd in par["node"].values():
+        for st in nd.get("spike_setup") or []:
+            if st.get("t_stop") is not None and float(st["t_stop"]) == old_stop:
+                st["t_stop"] = par["simu"]["sim_time"]
+    net, cells, base, w_ampa, w_nmda, chan, is_d2 = msn_channels(par, {"C1": 1.0, "C2": 1.0}, nch, B, seed, dev)
+    nC = cells.numel()
+    gen = torch.Generator(device="cpu").manual_seed(seed + 1000)
+    g = (g0 * 2 * torch.rand(B, nC, F, generator=gen)).to(dev)
+    sn = [torch.arange(net.off["SN"][0] + c, net.off["SN"][1], nch, device=dev) for c in range(nch)]
+    sn_n = torch.tensor([len(x) for x in sn], device=dev, dtype=torch.float)
+    steps_rest, steps_win = int(round(rest / DT)), int(round(WIN / DT))
+    sgn = torch.where(is_d2[None, :], -1.0, 1.0)
+    grp = torch.stack([(chan == ch) & (is_d2 == d2) for ch in range(nch) for d2 in (False, True)]).float()
+    ar = torch.arange(B, device=dev)
+    t0 = time.time()
+    for _ in range(int(round(warm / DT))):
+        net.step()
+    print(f"стенд фразы: P {P}, признаков {F}, каналов {nch}, MSN {nC}; прогрев {time.time() - t0:.0f} с", flush=True)
+
+    # среда: у агента — фраза, длина, фаза (0 — запись, 1 — чтение), шаг t
+    def new_phrase(mask: torch.Tensor) -> None:
+        n = int(mask.sum())
+        if n == 0:
+            return
+        phrase[mask] = torch.randint(0, NLET, (n, P), generator=gen).to(dev)
+        length[mask] = torch.randint(2, P + 1, (n,), generator=gen).to(dev)
+        phase[mask] = 0
+        step[mask] = 0
+
+    phrase = torch.zeros(B, P, dtype=torch.long, device=dev)
+    length = torch.zeros(B, dtype=torch.long, device=dev)
+    phase = torch.zeros(B, dtype=torch.long, device=dev)
+    step = torch.zeros(B, dtype=torch.long, device=dev)
+    new_phrase(torch.ones(B, dtype=torch.bool, device=dev))
+    reg = torch.full((B, P), -1, dtype=torch.long, device=dev)
+    trace = torch.zeros(B, nC, F, device=dev)
+    V = torch.zeros(B, device=dev)
+    log = {k: [] for k in ("phase", "pos", "open", "reward", "da", "g_mean")}
+    for tr in range(trials):
+        for _ in range(steps_rest):
+            net.step()
+        x = torch.zeros(B, F, device=dev)
+        x[ar, phase] = 1.0                                     # 0 — «пришло слово», 1 — «повторяю»
+        x[ar, 2 + step] = 1.0                                  # позиция счётчика
+        word = phrase[ar, step]
+        rate = base[None, :] * (g * x[:, None, :]).sum(-1)    # [B, nC], Гц
+        lam = rate * (DT * 1e-3)
+        n_msn = torch.zeros(B, nC, device=dev)
+        n_sn = torch.zeros(B, nch, device=dev)
+        for _ in range(steps_win):
+            c = torch.poisson(lam)
+            slot = (net.k + DELAY_STEPS) % net.D
+            net.ring[slot, 0][:, cells] += (c * w_ampa).to(net.ring.dtype)
+            net.ring[slot, 1][:, cells] += (c * w_nmda).to(net.ring.dtype)
+            s = net.step()
+            n_msn += s[:, cells].float()
+            for ch in range(nch):
+                n_sn[:, ch] += s[:, sn[ch]].float().sum(1)
+        sn_hz = n_sn / sn_n / (WIN / 1000.0)
+        opened = sn_hz < THRESHOLD                            # [B, 2P]
+        o_w, o_r = opened[:, :P], opened[:, P:]
+        is_read = phase == 1
+        # чтение: выданное — содержимое открытых ячеек до записи этой пробы
+        agree = ((reg == word[:, None]) | ~o_r).all(1)
+        good = o_r.any(1) & agree
+        r = torch.where(is_read, good.float(), torch.full((B,), float("nan"), device=dev))
+        # запись: открытый канал записи кладёт слово пробы (на чтении слова нет — ячейка стирается)
+        reg = torch.where(o_w, torch.where(is_read, -1, word)[:, None], reg)
+        pred = V.clamp(p_lo, p_hi)
+        da = torch.where(is_read, torch.nan_to_num(r) - pred, torch.zeros_like(pred))
+        sat = ((V > p_hi) & (da > 0)) | ((V < p_lo) & (da < 0))
+        V += alpha * torch.where(sat & is_read, torch.zeros_like(da), da)
+        gate_sign = torch.where(opened[:, chan], 1.0, -0.7)
+        ntr = gate_sign * n_msn                                # [B, nC]
+        xa = x[:, None, :]
+        trace = trace + xa * (ntr[:, :, None] - ntr.abs().clamp(max=1.0)[:, :, None] * trace)
+        mult = torch.where(is_d2[None, :, None] & (da[:, None, None] > 0) & (trace < 0), 0.1, 1.0)
+        g = (g + lr * da[:, None, None] * sgn[:, :, None] * trace * mult).clamp(0.0, gmax)
+        log["phase"].append(phase.cpu()); log["pos"].append(step.cpu()); log["open"].append(opened.cpu())
+        log["reward"].append(r.cpu()); log["da"].append(da.cpu())
+        log["g_mean"].append(torch.stack([g[:, (chan == ch) & (is_d2 == d2), :].mean((0, 1)) for ch in range(nch)
+                                          for d2 in (False, True)]).cpu())   # [2nch, F]
+        # шаг среды
+        step = step + 1
+        to_read = (phase == 0) & (step >= length)
+        phase = torch.where(to_read, 1, phase)
+        step = torch.where(to_read, 0, step)
+        done = (phase == 1) & (step >= length) & ~to_read
+        new_phrase(done)
+        if (tr + 1) % 10 == 0:
+            print(f"проба {tr + 1}: " + summary(log, P, 10) + f", SNr {float(sn_hz.mean()):.1f} Гц, "
+                  f"{time.time() - t0:.0f} с", flush=True)
+    out = o.get("out")
+    if out:
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        torch.save({k: torch.stack(v) for k, v in log.items()} | {"opts": o}, out + ".pt")
+        plot(out)
+
+
+def rates(log: dict, P: int, n: int | None = None) -> dict:
+    """Доли открытий за последние n проб: нужный канал / чужой той же группы / канал другой группы."""
+    sl = slice(-n, None) if n else slice(None)
+    ph, pos = torch.stack(log["phase"][sl]), torch.stack(log["pos"][sl])
+    op = torch.stack(log["open"][sl]).float()                 # [T, B, 2P]
+    rw = torch.stack(log["reward"][sl])
+    own = op.gather(2, (pos + ph * P)[..., None]).squeeze(2)  # нужный канал
+    grp_sum = torch.where(ph[..., None] == 0, op[..., :P], op[..., P:]).sum(2)
+    oth_sum = torch.where(ph[..., None] == 0, op[..., P:], op[..., :P]).sum(2)
+    res = {"верно": float(torch.nanmean(rw))}
+    for k, nm in ((0, "зап"), (1, "чт")):
+        m = ph == k
+        res[f"{nm}: свой"] = float(own[m].mean())
+        res[f"{nm}: чужой"] = float(((grp_sum - own) / (P - 1))[m].mean())
+        res[f"{nm}: др."] = float((oth_sum / P)[m].mean())
+    return res
+
+
+def summary(log: dict, P: int, n: int) -> str:
+    return ", ".join(f"{k} {v:.2f}" for k, v in rates(log, P, n).items())
+
+
+def plot(out: str) -> None:
+    d = torch.load(out + ".pt", weights_only=False)
+    P = int(d["opts"].get("p", 3))
+    T = d["phase"].shape[0]
+    W = 20
+    keys = ["верно", "зап: свой", "зап: чужой", "зап: др.", "чт: свой", "чт: чужой", "чт: др."]
+    ys = {k: [] for k in keys}
+    xs = []
+    lg = {k: list(d[k]) for k in ("phase", "pos", "open", "reward")}
+    for t in range(W, T + 1, 5):
+        sub = {k: v[t - W:t] for k, v in lg.items()}
+        r = rates(sub, P)
+        xs.append(t)
+        for k in keys:
+            ys[k].append(r[k])
+    fig, ax = plt.subplots(3, 1, figsize=(10, 9), sharex=True)
+    ax[0].plot(xs, ys["верно"], color=COLORS[0])
+    ax[0].set_ylabel(f"верно на чтении (окно {W} проб)"); ax[0].set_ylim(0, 1)
+    for i, k in enumerate(keys[1:4]):
+        ax[1].plot(xs, ys[k], color=COLORS[i], label=k)
+    ax[1].set_ylabel("открыт, события записи"); ax[1].legend(fontsize=8); ax[1].set_ylim(0, 1)
+    for i, k in enumerate(keys[4:]):
+        ax[2].plot(xs, ys[k], color=COLORS[i], label=k)
+    ax[2].set_ylabel("открыт, события чтения"); ax[2].legend(fontsize=8); ax[2].set_ylim(0, 1)
+    ax[2].set_xlabel("проба")
+    for a in ax:
+        _style(a)
+    fig.suptitle(f"б4а: ворота E1 учатся (PBWM) — {os.path.basename(out)}", color=INK)
+    fig.tight_layout()
+    fig.savefig(out + ".png", dpi=100)
+    print(out + ".png")
+
+
+if __name__ == "__main__":
+    main(dict(a.split("=", 1) for a in sys.argv[1:]))

@@ -154,6 +154,13 @@ def main(o: dict) -> None:
         trace = trace + xa * (ntr[:, :, None] - ntr.abs().clamp(max=1.0)[:, :, None] * trace)
         mult = torch.where(is_d2[None, :, None] & (da[:, None, None] > 0) & (trace < 0), 0.1, 1.0)
         g = (g + lr * da[:, None, None] * sgn[:, :, None] * trace * mult).clamp(0.0, gmax)
+        # ach_decay (AChDecay PBWM, pbwm_paths.go DWtMatrix: tr −= min(1, ACh·AChDecay)·tr): ACh от холинергических
+        # интернейронов в событие награды сбрасывает след — иначе старый след признака получает кредит на каждой
+        # следующей награде. У sir2 AChDecay 0; в стриатуме CIN дают паузу на награду и её предвестники (Aosaki
+        # et al. 1994, https://doi.org/10.1523/JNEUROSCI.14-06-03969.1994) — ACh = 1 в событие награды.
+        ach_dk = float(o.get("ach_decay", 0.0))
+        if ach_dk > 0:
+            trace = trace * (1.0 - min(1.0, ach_dk) * rew.float())[:, None, None]
         log["phase"].append(phase.cpu()); log["pos"].append(step.cpu()); log["open"].append(opened.cpu())
         log["reward"].append(r.cpu()); log["da"].append(da.cpu())
         log["g_mean"].append(torch.stack([g[:, (chan == ch) & (is_d2 == d2), :].mean((0, 1)) for ch in range(nch)

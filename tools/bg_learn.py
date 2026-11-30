@@ -80,8 +80,16 @@ class STDE:
     RATE_SYN = 25.0
 
     def __init__(self, B: int, nC: int, is_d2: torch.Tensor, rate_pre: torch.Tensor, g0: float, dt_s: float, dev,
-                 tonic0: bool = False):
+                 tonic0: bool = False, iino: bool = False):
         self.dt = dt_s
+        # iino (phasic=iino, ISSUES 47; требует tonic0): знак дофамина читают разные рецепторы — D1-клетки меняют
+        # вес только при скачке (Yagishita 2014: LTP D1 со скачком DA; Iino 2020: шипики D1 на провал не
+        # отвечают), D2-клетки — только при провале (Iino et al. 2020, https://doi.org/10.1038/s41586-020-2115-1:
+        # D2R ловят провал от 0.4 с и снимают торможение A2A-роста шипиков D2-SPN; тонический DA рост держит).
+        # Провал длиннее скачка: τ провала 0.5 с (в срезах ловится от 0.4 с; in vivo провал при пропуске награды
+        # < 1 с — нижний край), скачок — τ 20 мс авторов Gurney; концентрация DA не ниже 0.
+        self.iino = iino
+        self.TAU_DIP = 0.5
         sh = (B, nC, 3)
         self.s_pos, self.pos, self.neg = (torch.zeros(sh, device=dev) for _ in range(3))
         self.s_neg = torch.zeros(B, nC, device=dev)
@@ -132,10 +140,20 @@ class STDE:
         self.pos -= self.pos * (self.dt / self.TAU_ELIG)
         if phi is not None:
             self.da = self.da + phi
-        self.da = self.da - self.da * (self.dt / self.TAU_PHI) + self.DA_TONIC * (self.dt / self.TAU_PHI)
+            if self.iino:
+                self.da = self.da.clamp(min=0.0)
+        if self.iino:
+            tau = torch.where(self.da < self.DA_TONIC, self.TAU_DIP, self.TAU_PHI)
+            self.da = self.da - (self.da - self.DA_TONIC) * (self.dt / tau)
+        else:
+            self.da = self.da - self.da * (self.dt / self.TAU_PHI) + self.DA_TONIC * (self.dt / self.TAU_PHI)
         a = self._alpha(self.da[:, None])                                        # [B, nC]
         kp = a * self.kp_hi + (1 - a) * self.kp_lo - self.kp0
         kn = a * self.kn_hi + (1 - a) * self.kn_lo - self.kn0
+        if self.iino:
+            up = (self.da > self.DA_TONIC)[:, None]                              # [B, 1]
+            on = torch.where(self.is_d2[None, :], ~up, up).float()               # D1 — скачок, D2 — провал
+            kp, kn = kp * on, kn * on
         return g + self.scale[:, None] * (self.pos * kp[:, :, None] + self.neg * kn[:, :, None])
 
 
@@ -228,7 +246,9 @@ def main(o: dict) -> None:
         pre = float(o.get("pre", g0))
         gmax = float(o.get("gmax", 5.0 * g0))
         rate_pre = base * pre
-        stde = STDE(B, nC, is_d2, rate_pre, g0, DT * 1e-3, dev, tonic0=o.get("tonic0", "0") == "1")
+        stde = STDE(B, nC, is_d2, rate_pre, g0, DT * 1e-3, dev, tonic0=o.get("tonic0", "0") == "1",
+                    iino=o.get("phasic", "") == "iino")
+        assert not stde.iino or o.get("tonic0", "0") == "1", "phasic=iino — только вместе с tonic0=1"
         lam_task = rate_pre[None, :] * (DT * 1e-3)
         lam_bg = (rate_pre * (BG_SYN / STDE.RATE_SYN) * (DT * 1e-3))[None, :, None].expand(B, nC, 3)
         if task_bg:
@@ -270,9 +290,11 @@ def main(o: dict) -> None:
     # DA на КАЖДОЙ пробе: δ = r + γ·V(после) − V(до). Опора: ответ дофаминовых клеток переходит с награды на
     # самый ранний предсказывающий сигнал — инструкцию отложенного ответа (Schultz, Apicella & Ljungberg 1993,
     # обезьяна, https://doi.org/10.1523/JNEUROSCI.13-03-00900.1993; TD-прочтение — Montague, Dayan &
-    # Sejnowski 1996); у sir2 RWPred видит содержимое ПФК (PFCmntD). γ не измерен — 0.9 на пробу (допущение).
+    # Sejnowski 1996); у sir2 RWPred видит содержимое ПФК (PFCmntD). Эпизод S … R кончается на R (после R
+    # ценность не подставляется), γ = 1: на пробе без смены состояния δ = 0 — дофаминовые клетки не дают
+    # провала на каждое нейтральное событие (с γ < 1 был систематический провал (γ − 1)·V на каждой пробе).
     td = o.get("da", "rw") == "td"
-    gamma = float(o.get("gamma", 0.9))
+    gamma = float(o.get("gamma", 1.0))
     Vm = torch.zeros(B, 2, device=dev)
     sn = [torch.arange(net.off["SN"][0] + c, net.off["SN"][1], nch, device=dev) for c in range(nch)]
     sn_n = torch.tensor([len(x) for x in sn], device=dev, dtype=torch.float)
@@ -409,12 +431,15 @@ def main(o: dict) -> None:
             sat = ((V[:, 2] > p_hi) & (da > 0)) | ((V[:, 2] < p_lo) & (da < 0))
             V[:, 2] += alpha * torch.where(sat, torch.zeros_like(da), da)
             if td:
-                da = torch.nan_to_num(r) + gamma * Vm[ar, m_aft] - Vm[ar, m_bef]
+                da = torch.nan_to_num(r) + torch.where(is_r, 0.0, gamma * Vm[ar, m_aft]) - Vm[ar, m_bef]
                 Vm[ar, m_bef] += alpha * da
             if stde_on:
                 # фазический дофамин = скачок авторов (20) × ошибка предсказания; шум авторов DA_std 0.55
                 # на пробу с дофамином (make_stde_pars.m); придёт через 150 мс после окна
-                phi_due = torch.where((is_r | td) & ("nophasic" not in o), STDE.DA_PHASIC * da + 0.55 * torch.randn(B, generator=gen).to(dev),
+                # шум авторов — разброс амплитуды события награды; на S/I (da=td) без шума: с долгим провалом (phasic=iino)
+                # симметричный шум на каждой пробе давал провалы в 25 раз весомее скачков — NoGo рос от шума
+                noise = torch.where(is_r, 0.55 * torch.randn(B, generator=gen).to(dev), torch.zeros_like(da))
+                phi_due = torch.where((is_r | td) & ("nophasic" not in o), STDE.DA_PHASIC * da + noise,
                                       torch.zeros_like(da))
         if sir and not stde_on:
             # след PBWM (DWtMatrix, Decay 1): tr += ntr − min(1, |ntr|)·tr — у весов входа этой пробы

@@ -163,6 +163,15 @@ def main(o: dict) -> None:
         ach_dk = float(o.get("ach_decay", 0.0))
         if ach_dk > 0:
             trace = trace * (1.0 - min(1.0, ach_dk) * rew.float())[:, None, None]
+        # nogate (NoGateLRate PCore Axon, коммит 9f9a0183 2023, DWtSynMatrix: если слой стриатума не открыл ни
+        # одного канала, dw = NoGateLRate · ACh · rn.SpkMax · sn.CaSpkD — без дофамина, у D1 и D2 одинаково;
+        # «иначе BG не открывает ворот и учиться нечему»). Масштаб — как у авторов, доля основного темпа:
+        # NoGateLRate 0.005 при LRate.Base 0.1 (examples/pcore/params.go, «0.005 lowest that works») → 0.05·lr.
+        # ACh — событие награды (как в ach_decay); активность MSN — спайки окна n_msn, вход — признак x.
+        ng = float(o.get("nogate", 0.0))
+        if ng > 0:
+            none = (~opened.any(1) & rew).float()                # [B] слой не открыл ни одного канала, ACh = 1
+            g = (g + ng * lr * none[:, None, None] * n_msn[:, :, None] * x[:, None, :]).clamp(0.0, gmax)
         log["phase"].append(phase.cpu()); log["pos"].append(step.cpu()); log["open"].append(opened.cpu())
         log["reward"].append(r.cpu()); log["da"].append(da.cpu())
         log["g_mean"].append(torch.stack([g[:, (chan == ch) & (is_d2 == d2), :].mean((0, 1)) for ch in range(nch)
@@ -176,6 +185,8 @@ def main(o: dict) -> None:
         new_phrase(done)
         if (tr + 1) % 10 == 0:
             print(f"проба {tr + 1}: " + summary(log, P, 10) + f", SNr {float(sn_hz.mean()):.1f} Гц, "
+                  f"MSN {float(n_msn.mean()) / (WIN / 1000.0):.2f} Гц (активных {float((n_msn > 0).float().mean()):.2f}), "
+                  f"g {float(g.mean()):.3f}, "
                   f"{time.time() - t0:.0f} с", flush=True)
     out = o.get("out")
     if out:

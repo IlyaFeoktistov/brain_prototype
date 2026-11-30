@@ -266,6 +266,14 @@ def main(o: dict) -> None:
         return s_
 
     V = torch.zeros(B, 3, device=dev)
+    # da=td (task=sir, ISSUES 46): критик TD по состоянию памяти на границе проб (полоса 0 пуста / держит букву);
+    # DA на КАЖДОЙ пробе: δ = r + γ·V(после) − V(до). Опора: ответ дофаминовых клеток переходит с награды на
+    # самый ранний предсказывающий сигнал — инструкцию отложенного ответа (Schultz, Apicella & Ljungberg 1993,
+    # обезьяна, https://doi.org/10.1523/JNEUROSCI.13-03-00900.1993; TD-прочтение — Montague, Dayan &
+    # Sejnowski 1996); у sir2 RWPred видит содержимое ПФК (PFCmntD). γ не измерен — 0.9 на пробу (допущение).
+    td = o.get("da", "rw") == "td"
+    gamma = float(o.get("gamma", 0.9))
+    Vm = torch.zeros(B, 2, device=dev)
     sn = [torch.arange(net.off["SN"][0] + c, net.off["SN"][1], nch, device=dev) for c in range(nch)]
     sn_n = torch.tensor([len(x) for x in sn], device=dev, dtype=torch.float)
     if thal_on:
@@ -388,8 +396,10 @@ def main(o: dict) -> None:
             is_r = task == 2
             good = o_out.any(1) & agree
             r = torch.where(is_r, good.float(), torch.full_like(task, float("nan"), dtype=torch.float))
+            m_bef = (reg[:, 0] >= 0).long()
             reg = torch.where(opened[:, :nm], letter[:, None], reg)  # запись: открыт канал полосы → буква пробы
             maint = torch.where(task == 0, letter, torch.where(is_r, torch.full_like(maint, -1), maint))
+            m_aft = (reg[:, 0] >= 0).long()
             # дофамин только на R (награда — только на Recall, sir2.go ApplyReward)
             # предсказание обрезано PredRange (sir2.go #RWPred: 0.02–0.95, «single most important param! …
             # need penalty»; leabra rl.go ActFromGRWPred): снизу — ошибка всегда наказывается (DA ≤ −0.02),
@@ -398,10 +408,13 @@ def main(o: dict) -> None:
             da = torch.where(is_r, torch.nan_to_num(r) - pred, torch.zeros_like(pred))
             sat = ((V[:, 2] > p_hi) & (da > 0)) | ((V[:, 2] < p_lo) & (da < 0))
             V[:, 2] += alpha * torch.where(sat, torch.zeros_like(da), da)
+            if td:
+                da = torch.nan_to_num(r) + gamma * Vm[ar, m_aft] - Vm[ar, m_bef]
+                Vm[ar, m_bef] += alpha * da
             if stde_on:
                 # фазический дофамин = скачок авторов (20) × ошибка предсказания; шум авторов DA_std 0.55
                 # на пробу с дофамином (make_stde_pars.m); придёт через 150 мс после окна
-                phi_due = torch.where(is_r & ("nophasic" not in o), STDE.DA_PHASIC * da + 0.55 * torch.randn(B, generator=gen).to(dev),
+                phi_due = torch.where((is_r | td) & ("nophasic" not in o), STDE.DA_PHASIC * da + 0.55 * torch.randn(B, generator=gen).to(dev),
                                       torch.zeros_like(da))
         if sir and not stde_on:
             # след PBWM (DWtMatrix, Decay 1): tr += ntr − min(1, |ntr|)·tr — у весов входа этой пробы

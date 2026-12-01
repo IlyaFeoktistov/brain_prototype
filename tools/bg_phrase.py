@@ -51,9 +51,14 @@ def main(o: dict) -> None:
     P = int(o.get("p", 3))
     trials = int(o.get("trials", 200))
     rest = float(o.get("rest", 300.0))
-    lr = float(o.get("lr", 0.02))
+    # port=2 (по умолчанию, сверка 2026-12-01 с кодом авторов, PBWM_TRANSFER «Сверка переноса»): активность MSN
+    # в следе — доля от самой активной клетки слоя (0..1, как act Leabra / ract Axon), GateNoGoPosLR 1 (так в
+    # sir2.go, 0.1 — лишь значение по умолчанию), мягкие границы веса (Leabra WtFromDWt, SoftBound true),
+    # диапазон веса [0, 2·g0] — начальный вес в середине, как WtInit.Mean 0.5 при весе 0..1; lr 0.04 (sir2
+    # MatrixPath Lrate). port=1 — прежний перенос (сырые счёты спайков, 0.1, жёсткий упор, lr 0.02).
+    port = int(o.get("port", 2))
+    lr = float(o.get("lr", 0.04 if port >= 2 else 0.02))
     alpha = float(o.get("alpha", 0.1))
-    gmax = float(o.get("gmax", 2.0))
     p_lo, p_hi = (float(x) for x in o.get("pred", "0.02,0.95").split(","))
     torch.manual_seed(seed)
     # gates=2 (по умолчанию): BG решает «писать сейчас / читать сейчас» (каналы 0/1, признаки «слово /
@@ -65,6 +70,7 @@ def main(o: dict) -> None:
     # пробе активен один признак → 0.4; gates=pos — два (задача + позиция) → 0.2. При 0.2 и gates=2 ворота
     # не открываются ни разу за 120 проб (SNr 24 Гц, 2026-11-30).
     g0 = float(o.get("g0", 0.2 if by_pos else 0.4))
+    gmax = float(o.get("gmax", 2.0 * g0 if port >= 2 else 2.0))
     par = go_nogo_par(json.load(open(os.path.expanduser(o.get("par", PAR)))), nch)
     old_stop = float(par["simu"]["sim_time"])
     warm = float(o.get("warm", 1000.0))
@@ -76,13 +82,22 @@ def main(o: dict) -> None:
     net, cells, base, w_ampa, w_nmda, chan, is_d2 = msn_channels(par, {"C1": 1.0, "C2": 1.0}, nch, B, seed, dev)
     nC = cells.numel()
     gen = torch.Generator(device="cpu").manual_seed(seed + 1000)
-    g = (g0 * 2 * torch.rand(B, nC, F, generator=gen)).to(dev)
+    # начальный разброс: sir2 MatrixPath WtInit.Var 0.1 при Mean 0.5 (randx.Uniform — Mean ± Var) → g0·(1 ± 0.2);
+    # port 1 — прежний 0..2·g0 (разброс ±100%, в 5 раз шире авторского)
+    spread = 0.2 if port >= 2 else 1.0
+    g = (g0 * (1.0 + spread * (2 * torch.rand(B, nC, F, generator=gen) - 1))).to(dev)
     sn = [torch.arange(net.off["SN"][0] + c, net.off["SN"][1], nch, device=dev) for c in range(nch)]
     sn_n = torch.tensor([len(x) for x in sn], device=dev, dtype=torch.float)
     steps_rest, steps_win = int(round(rest / DT)), int(round(WIN / DT))
     sgn = torch.where(is_d2[None, :], -1.0, 1.0)
     grp = torch.stack([(chan == ch) & (is_d2 == d2) for ch in range(nch) for d2 in (False, True)]).float()
     ar = torch.arange(B, device=dev)
+
+    def upd(w: torch.Tensor, dw: torch.Tensor) -> torch.Tensor:
+        """Шаг веса: port 2 — мягкие границы Leabra (рост ×(1 − w/gmax), спад ×w/gmax), port 1 — упор."""
+        if port >= 2:
+            dw = torch.where(dw > 0, dw * (1.0 - w / gmax), dw * (w / gmax))
+        return (w + dw).clamp(0.0, gmax)
     t0 = time.time()
     for _ in range(int(round(warm / DT))):
         net.step()
@@ -151,11 +166,13 @@ def main(o: dict) -> None:
         sat = ((V > p_hi) & (da > 0)) | ((V < p_lo) & (da < 0))
         V += alpha * torch.where(sat, torch.zeros_like(da), da)
         gate_sign = torch.where(opened[:, chan], 1.0, -0.7)
-        ntr = gate_sign * n_msn                                # [B, nC]
+        act = n_msn / n_msn.amax(1, keepdim=True).clamp(min=1.0) if port >= 2 else n_msn
+        ntr = gate_sign * act                                  # [B, nC]
         xa = x[:, None, :]
         trace = trace + xa * (ntr[:, :, None] - ntr.abs().clamp(max=1.0)[:, :, None] * trace)
-        mult = torch.where(is_d2[None, :, None] & (da[:, None, None] > 0) & (trace < 0), 0.1, 1.0)
-        g = (g + lr * da[:, None, None] * sgn[:, :, None] * trace * mult).clamp(0.0, gmax)
+        mult = torch.where(is_d2[None, :, None] & (da[:, None, None] > 0) & (trace < 0),
+                           1.0 if port >= 2 else 0.1, 1.0)
+        g = upd(g, lr * da[:, None, None] * sgn[:, :, None] * trace * mult)
         # ach_decay (AChDecay PBWM, pbwm_paths.go DWtMatrix: tr −= min(1, ACh·AChDecay)·tr): ACh от холинергических
         # интернейронов в событие награды сбрасывает след — иначе старый след признака получает кредит на каждой
         # следующей награде. У sir2 AChDecay 0; в стриатуме CIN дают паузу на награду и её предвестники (Aosaki
@@ -165,13 +182,20 @@ def main(o: dict) -> None:
             trace = trace * (1.0 - min(1.0, ach_dk) * rew.float())[:, None, None]
         # nogate (NoGateLRate PCore Axon, коммит 9f9a0183 2023, DWtSynMatrix: если слой стриатума не открыл ни
         # одного канала, dw = NoGateLRate · ACh · rn.SpkMax · sn.CaSpkD — без дофамина, у D1 и D2 одинаково;
-        # «иначе BG не открывает ворот и учиться нечему»). Масштаб — как у авторов, доля основного темпа:
-        # NoGateLRate 0.005 при LRate.Base 0.1 (examples/pcore/params.go, «0.005 lowest that works») → 0.05·lr.
-        # ACh — событие награды (как в ach_decay); активность MSN — спайки окна n_msn, вход — признак x.
+        # «иначе BG не открывает ворот и учиться нечему»). Сдвиг абсолютный — у авторов не умножается на LRate:
+        # NoGateLRate 0.005 (examples/pcore/params.go, «0.005 lowest that works») при начальном весе Matrix
+        # SWt.Init.Mean 0.5 → 1% веса за пробу у самой активной клетки; у нас вес в единицах g0 → ng·g0/0.5.
+        # Активность клетки — доля от самой активной клетки слоя (ract = GeIntMax / layer max — так авторы
+        # нормируют в 09ab1fe7, DWtSynMatrix); SpkMax у Axon тоже 0..1. ACh — на каждой пробе: у авторов ACh
+        # даёт слой RSalienceACh = max(награда, активность входных слоёв) (layer_compute.go, 9f9a0183) — значимый
+        # стимул поднимает ACh и без награды; у нас на каждой пробе стимул (слово или «повторяю»), ACh = 1. Пауза
+        # холинергических интернейронов на условный стимул — Aosaki et al. 1994 (ссылка у ach_decay). Вход — признак x (sn.CaSpkD активного признака = 1). Первый перенос (0.05·lr на счёт спайков) давал
+        # сдвиг в ~30 раз меньше — ошибка масштаба (2026-12-01).
         ng = float(o.get("nogate", 0.0))
         if ng > 0:
-            none = (~opened.any(1) & rew).float()                # [B] слой не открыл ни одного канала, ACh = 1
-            g = (g + ng * lr * none[:, None, None] * n_msn[:, :, None] * x[:, None, :]).clamp(0.0, gmax)
+            none = (~opened.any(1)).float()                      # [B] слой не открыл ни одного канала
+            ract = n_msn / n_msn.amax(1, keepdim=True).clamp(min=1.0)
+            g = upd(g, ng * (g0 / 0.5) * none[:, None, None] * ract[:, :, None] * x[:, None, :])
         log["phase"].append(phase.cpu()); log["pos"].append(step.cpu()); log["open"].append(opened.cpu())
         log["reward"].append(r.cpu()); log["da"].append(da.cpu())
         log["g_mean"].append(torch.stack([g[:, (chan == ch) & (is_d2 == d2), :].mean((0, 1)) for ch in range(nch)

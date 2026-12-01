@@ -57,6 +57,8 @@ def main(o: dict) -> None:
     # диапазон веса [0, 2·g0] — начальный вес в середине, как WtInit.Mean 0.5 при весе 0..1; lr 0.04 (sir2
     # MatrixPath Lrate). port=1 — прежний перенос (сырые счёты спайков, 0.1, жёсткий упор, lr 0.02).
     port = int(o.get("port", 2))
+    # GateNoGoPosLR: sir2 — 1, leabra по умолчанию — 0.1 (опция nogo_pos= — для диагностики угасания записи)
+    nogo_pos = float(o.get("nogo_pos", 1.0 if port >= 2 else 0.1))
     lr = float(o.get("lr", 0.04 if port >= 2 else 0.02))
     alpha = float(o.get("alpha", 0.1))
     p_lo, p_hi = (float(x) for x in o.get("pred", "0.02,0.95").split(","))
@@ -171,7 +173,7 @@ def main(o: dict) -> None:
         xa = x[:, None, :]
         trace = trace + xa * (ntr[:, :, None] - ntr.abs().clamp(max=1.0)[:, :, None] * trace)
         mult = torch.where(is_d2[None, :, None] & (da[:, None, None] > 0) & (trace < 0),
-                           1.0 if port >= 2 else 0.1, 1.0)
+                           nogo_pos, 1.0)
         g = upd(g, lr * da[:, None, None] * sgn[:, :, None] * trace * mult)
         # ach_decay (AChDecay PBWM, pbwm_paths.go DWtMatrix: tr −= min(1, ACh·AChDecay)·tr): ACh от холинергических
         # интернейронов в событие награды сбрасывает след — иначе старый след признака получает кредит на каждой

@@ -123,6 +123,22 @@ def main(o: dict) -> None:
     reg = torch.full((B, P), -1, dtype=torch.long, device=dev)
     trace = torch.zeros(B, nC, F, device=dev)
     V = torch.zeros(B, device=dev)
+    # rwpred=1 — RWPred sir2 (leabra rl.go: ActFromGRWPred, ActFromGRWDa, DWtRW; sir2.go ConnectLayers ctrl/pfcMntD/
+    # pfcOutD → RWPred, RWPath Lrate 0.02, WtInit 0): предсказание награды — линейная сумма входов, обрезанная
+    # PredRange; DA = r − pred только в событие награды; dw = lrate·DA·s, без роста у верхнего края (Ge > Act, DA > 0)
+    # и без спада у нижнего. Входы: CtrlInput — признаки задачи x; pfcMntD — содержимое ячеек (позиция × буква,
+    # что держит рабочая память); pfcOutD — выданное открытыми воротами чтения (позиция × буква). rwpred=0 —
+    # прежнее одно число V без контекста (долг из сверки переноса 2026-12-01).
+    rwpred = o.get("rwpred", "1") == "1"   # по умолчанию — как sir2 (2026-12-02)
+    rp_lr = float(o.get("rp_lr", 0.02))
+    S = F + 2 * P * NLET
+    w_rp = torch.zeros(B, S, device=dev)
+    # масштаб входа (leabra layer.go GScaleFromAvgAct, act.go SLayActScale): Ge = Σ_p GScale_p·Σ w·s, GScale_p =
+    # Rel_p/ΣRel · 1/round(ActAvg_p·N_p) при полной связности. Три проекции RWPath с Rel 1 → по 1/3; CtrlInput —
+    # одна активная из F (ActAvg адаптивна → 1/1); PFC — ActAvg.Init 0.2 Fixed (sir2.go .PFC) → 1/round(0.2·P·NLET).
+    # dW этим не масштабируется (DWtRW: lrate·DA·sn.Act). Без масштаба предсказание менялось в ~3–6 раз быстрее.
+    sc_pfc = 1.0 / max(1, round(0.2 * P * NLET))
+    gsc = torch.cat([torch.full((F,), 1.0), torch.full((2 * P * NLET,), sc_pfc)]).to(dev) / 3.0
     log = {k: [] for k in ("phase", "pos", "open", "reward", "da", "g_mean",
                                                 "dgw_read", "dgw_spoke")}
     for tr in range(trials):
@@ -165,12 +181,25 @@ def main(o: dict) -> None:
         spoke = o_r.any(1) & ~is_read & (not by_pos) & (o.get("spoke", "1") != "0")
         r = torch.where(is_read, good.float(), torch.where(spoke, 0.0, float("nan")))
         rew = is_read | spoke
+        if rwpred:
+            mnt = torch.nn.functional.one_hot(reg.clamp(min=0), NLET).float() * (reg >= 0).float()[..., None]
+            outp = mnt * o_r.float()[..., None]
+            s_rp = torch.cat([x, mnt.flatten(1), outp.flatten(1)], 1)       # [B, S]
+            rp_ge = (gsc * w_rp * s_rp).sum(1)
+            rp_pred = rp_ge.clamp(p_lo, p_hi)
         # запись: открытый канал записи кладёт слово пробы (на чтении слова нет — ячейка стирается)
         reg = torch.where(o_w, torch.where(is_read, -1, word)[:, None], reg)
-        pred = V.clamp(p_lo, p_hi)
+        if rwpred:
+            pred, ge = rp_pred, rp_ge
+        else:
+            pred, ge = V.clamp(p_lo, p_hi), V
         da = torch.where(rew, torch.nan_to_num(r) - pred, torch.zeros_like(pred))
-        sat = ((V > p_hi) & (da > 0)) | ((V < p_lo) & (da < 0))
-        V += alpha * torch.where(sat, torch.zeros_like(da), da)
+        sat = ((ge > pred) & (da > 0)) | ((ge < pred) & (da < 0))
+        da_l = torch.where(sat, torch.zeros_like(da), da)
+        if rwpred:
+            w_rp += rp_lr * da_l[:, None] * s_rp
+        else:
+            V += alpha * da_l
         gate_sign = torch.where(opened[:, chan], 1.0, -0.7)
         act = n_msn / n_msn.amax(1, keepdim=True).clamp(min=1.0) if port >= 2 else n_msn
         ntr = gate_sign * act                                  # [B, nC]

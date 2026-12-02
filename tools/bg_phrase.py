@@ -123,7 +123,8 @@ def main(o: dict) -> None:
     reg = torch.full((B, P), -1, dtype=torch.long, device=dev)
     trace = torch.zeros(B, nC, F, device=dev)
     V = torch.zeros(B, device=dev)
-    log = {k: [] for k in ("phase", "pos", "open", "reward", "da", "g_mean")}
+    log = {k: [] for k in ("phase", "pos", "open", "reward", "da", "g_mean",
+                                                "dgw_read", "dgw_spoke")}
     for tr in range(trials):
         for _ in range(steps_rest):
             net.step()
@@ -158,7 +159,10 @@ def main(o: dict) -> None:
         good = o_r.any(1) & agree
         # на записи учитель слышит лишнее слово (gates=2): заговорил во время фразы — ошибка (r 0), молчал — нет
         # события награды; в первом варианте (gates=pos) награда только на чтении
-        spoke = o_r.any(1) & ~is_read & (not by_pos)
+        # spoke=0 — как sir2 (sir2.go ApplyReward: «only reward on recall trials!»): на записи награды нет вовсе.
+        # Наказание за слово во время фразы — своё [нет у авторов]; дофамин общий, и в той же пробе он бьёт по
+        # открытым воротам записи (диагностика угасания записи, 2026-12-02)
+        spoke = o_r.any(1) & ~is_read & (not by_pos) & (o.get("spoke", "1") != "0")
         r = torch.where(is_read, good.float(), torch.where(spoke, 0.0, float("nan")))
         rew = is_read | spoke
         # запись: открытый канал записи кладёт слово пробы (на чтении слова нет — ячейка стирается)
@@ -174,7 +178,15 @@ def main(o: dict) -> None:
         trace = trace + xa * (ntr[:, :, None] - ntr.abs().clamp(max=1.0)[:, :, None] * trace)
         mult = torch.where(is_d2[None, :, None] & (da[:, None, None] > 0) & (trace < 0),
                            nogo_pos, 1.0)
+        g_prev = g
         g = upd(g, lr * da[:, None, None] * sgn[:, :, None] * trace * mult)
+        # разложение сдвига входа «слово» у клеток канала записи (Go − NoGo) по событиям: чтение / «заговорил»
+        if not by_pos:
+            dgw = (g - g_prev)[:, :, 0]
+            net_w = (dgw * ((chan == 0) & ~is_d2).float()).sum(1) / max(1, int(((chan == 0) & ~is_d2).sum())) \
+                - (dgw * ((chan == 0) & is_d2).float()).sum(1) / max(1, int(((chan == 0) & is_d2).sum()))
+            log["dgw_read"].append((net_w * is_read.float()).cpu())
+            log["dgw_spoke"].append((net_w * spoke.float()).cpu())
         # ach_decay (AChDecay PBWM, pbwm_paths.go DWtMatrix: tr −= min(1, ACh·AChDecay)·tr): ACh от холинергических
         # интернейронов в событие награды сбрасывает след — иначе старый след признака получает кредит на каждой
         # следующей награде. У sir2 AChDecay 0; в стриатуме CIN дают паузу на награду и её предвестники (Aosaki
@@ -213,11 +225,13 @@ def main(o: dict) -> None:
             print(f"проба {tr + 1}: " + summary(log, P, 10) + f", SNr {float(sn_hz.mean()):.1f} Гц, "
                   f"MSN {float(n_msn.mean()) / (WIN / 1000.0):.2f} Гц (активных {float((n_msn > 0).float().mean()):.2f}), "
                   f"g {float(g.mean()):.3f}, "
-                  f"{time.time() - t0:.0f} с", flush=True)
+                  + (f"Δ(Go−NoGo) записи: чтение {float(torch.stack(log['dgw_read'][-10:]).sum(0).mean()):+.4f}, "
+                     f"«заговорил» {float(torch.stack(log['dgw_spoke'][-10:]).sum(0).mean()):+.4f}, " if log["dgw_read"] else "")
+                  + f"{time.time() - t0:.0f} с", flush=True)
     out = o.get("out")
     if out:
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-        torch.save({k: torch.stack(v) for k, v in log.items()} | {"opts": o}, out + ".pt")
+        torch.save({k: torch.stack(v) for k, v in log.items() if v} | {"opts": o}, out + ".pt")
         # выученные веса входов (для ворот E1, tools/e1_bg_gate.py): g [B, nC, F] и раскладка клеток
         torch.save({"g": g.cpu(), "chan": chan.cpu(), "is_d2": is_d2.cpu(), "base": base.cpu(), "opts": o},
                    out + "_g.pt")

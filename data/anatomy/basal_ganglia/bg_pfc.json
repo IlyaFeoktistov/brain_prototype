@@ -1,0 +1,11 @@
+{
+  "model": "lindahl",
+  "paper": "Lindahl & Hellgren Kotaleski 2016, eNeuro 3:e0156-16.2016, https://doi.org/10.1523/ENEURO.0156-16.2016 (крыса)",
+  "source": "github.com/mickelindahl/bgmodel 1.0.0 — параметры выгружены кодом авторов (~/.brain/lindahl/dump/dump_fig1.py), размах бета подобран их процедурой (tools/bg_tune.py)",
+  "par": "basal_ganglia/lindahl_fig1_beta_0_10000_tuned.json",
+  "channels": 2,
+  "nsub": 10,
+  "cortex": {"areas": ["prefrontal", "association"], "layers": ["L23", "L5"]},
+  "cortex_rest_hz": 2.1,
+  "cortex_rest_note": "частота покоя пула L2/3 + L5 E ПФК и смысловой коры: словесный мозг, зерно 1, после адаптации 30 с, 2 с тишины (2026-12-04): ПФК L2/3 1.50, L5 1.80; смысловая L2/3 2.59, L5 2.62 Гц; среднее по клеткам 2.08"
+}

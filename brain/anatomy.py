@@ -153,6 +153,9 @@ NUCLEI = {
 # Сети CA3 и зубчатой (brain/circuit.py) — файлы в data/.
 CA3_CIRCUIT = "hippocampus/ca3_kopsick.json"
 DG_CIRCUIT = "hippocampus/dg_chavlis.json"
+# Префронтальная петля BG (brain/bg_pfc.py): SNr авторов и прочих клеток сети (Lindahl 2016, сеть 10 000).
+BG_PFC_CIRCUIT = "basal_ganglia/bg_pfc.json"
+BG_PFC_CELLS = (94, 9906)
 
 
 def _circuit_inhibitory(name: str) -> float:
@@ -321,6 +324,13 @@ def areas(cfg) -> list[AreaSpec]:
                  cells=HIPPOCAMPUS_CELLS["entorhinal_vb"]),
         _nucleus("entorhinal_va", "энторинальная кора, слой Va (выход в кору)",
                  cells=HIPPOCAMPUS_CELLS["entorhinal_va"]),
+        # ---- префронтальная петля базальных ганглиев (brain/bg_pfc.py) ----
+        # Сеть Lindahl & Hellgren Kotaleski 2016 целиком (10 000 клеток авторов, 8 типов): выход —
+        # SNr (главные клетки зоны), прочие типы — места тормозных. Вход — клетки L2/3 и L5 ПФК и
+        # смысловой коры (внутри сети); выход в MD — этап «б». Зона последней — клетки прочих
+        # зон не сдвигаются.
+        AreaSpec("bg_pfc", "базальные ганглии префронтальной петли (Lindahl 2016)", cells=BG_PFC_CELLS[0],
+                 circuit=BG_PFC_CIRCUIT, local_inhibitory=BG_PFC_CELLS[1] / sum(BG_PFC_CELLS)),
     ]
 
 

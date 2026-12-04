@@ -28,6 +28,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 
@@ -152,7 +153,7 @@ class E1Net:
         return self.ans.spk.view(B, P, NANS).sum(2)
 
 
-def build(seed: int, adapt: int, screen: int):
+def build(seed: int, adapt: int, screen: int, cache: str | None = None):
     torch.set_num_threads(2)
     mind, b = word_port.build({"seed": seed, "size": "small"})
     b.cfg.event_overflow = "warn"
@@ -160,6 +161,15 @@ def build(seed: int, adapt: int, screen: int):
     vocab = list(chat_exam.WORDS) + ["повтори", "?", chat_exam.UNKNOWN] + [w for p in chat_exam.PAIRS for w in p]
     if len(vocab) != b.cfg.words_count:
         raise ValueError(f"словарь {len(vocab)} слов, а порт на {b.cfg.words_count}")
+    # Кэш (cache=файл.pt): мозг после разгона, адаптации и скрининга — проверки ревизии
+    # (docs/CHAT_REVISION.md, п. 4) идут от одного и того же состояния.
+    if cache and os.path.exists(cache):
+        saved = torch.load(cache, map_location=b.device, weights_only=False)
+        b.load_state_dict(saved["brain"])
+        word_port.LAST_SEL = saved["sel"]
+        L23 = b.areas["association"].layers["L23"]["E"]
+        conv = [torch.nonzero(saved["sel"][i] > SEL_SD).squeeze(1) + L23.start for i in range(len(vocab))]
+        return b, port, vocab, saved["pops"], saved["thr"], conv
     b.cfg.homeostasis = True
     b.run(2500.0, port.hear(None, 2500.0))
     for _ in range(adapt):
@@ -171,7 +181,36 @@ def build(seed: int, adapt: int, screen: int):
     b.plasticity = plastic
     L23 = b.areas["association"].layers["L23"]["E"]
     conv = [torch.nonzero(word_port.LAST_SEL[i] > SEL_SD).squeeze(1) + L23.start for i in range(len(vocab))]
+    if cache:
+        torch.save({"brain": b.state_dict(), "sel": word_port.LAST_SEL, "pops": pops, "thr": thr}, cache)
     return b, port, vocab, pops, thr, conv
+
+
+def knockout(b, opts: dict) -> str:
+    """Проверки выключением (docs/CHAT_REVISION.md, п. 4) — на всё время экзамена E1.
+    plast=0 — пластичность мозга выключена; striatum=0 — стриатум мозга (D1, D2, FSI)
+    зажат в молчание: петля motor + BG без входа стриатума; chem=0 — концентрации веществ
+    заморожены на уровне после адаптации (вымывания нет, выброса нет)."""
+
+    done = []
+    if opts.get("plast", "1") == "0":
+        b.plasticity = False
+        done.append("пластичность выкл.")
+    if opts.get("striatum", "1") == "0":
+        cells = [b.areas[a].cells for a in ("striatum_d1", "striatum_d2", "fsi") if a in b.areas]
+        for c in cells:
+            b.clamp_mask[c] = True
+        b.clamp_now.zero_()
+        b.clamp_on = True
+        b._graphs = {}
+        done.append("стриатум молчит (" + ", ".join(a for a in ("striatum_d1", "striatum_d2", "fsi") if a in b.areas) + ")")
+    if opts.get("chem", "1") == "0":
+        for decay, release, basal in b.chemistry_by_state:
+            decay.fill_(1.0)
+            release.zero_()
+            basal.zero_()
+        done.append("химия заморожена: " + ", ".join(f"{n} {float(c):.3g}" for n, c in zip(b.chemistry_names, b.chemistry)))
+    return "; ".join(done) or "контроль"
 
 
 def main(opts: dict) -> None:
@@ -180,7 +219,8 @@ def main(opts: dict) -> None:
     trials = int(opts.get("trials", 4))
     trace = opts.get("trace")
     t0 = time.time()
-    b, port, vocab, pops, thr, conv = build(seed, int(opts.get("adapt", 30)), int(opts.get("screen", 4)))
+    b, port, vocab, pops, thr, conv = build(seed, int(opts.get("adapt", 30)), int(opts.get("screen", 4)), opts.get("cache"))
+    print(f"вариант: {knockout(b, opts)}", flush=True)
     index = {w: i for i, w in enumerate(vocab)}
     cells = {w: pops[i] for i, w in enumerate(vocab)}
     thr_w = {w: float(thr[i]) for i, w in enumerate(vocab)}
@@ -192,6 +232,7 @@ def main(opts: dict) -> None:
         return over[0] if len(over) == 1 else ("" if not over else "?")
 
     texts = chat_exam.phrases(seed, trials)
+    norm = opts.get("norm", "1") == "1"
     for s_mode in opts.get("s", "task").split(","):
         # режим входа стриатума записи: s_mode
         # Вход E1: "task"/"off" — схождение (все клетки слова > SEL_SD), "sum" — 20 клеток, как было.
@@ -199,6 +240,7 @@ def main(opts: dict) -> None:
                     else [pops[index[w]][:NWORD].to(b.device) for w in chat_exam.WORDS])
         print(f"режим входа стриатума записи: {s_mode}; источники E1 по словам: " + " ".join(f"{w} {len(x)}" for w, x in zip(chat_exam.WORDS, src_sets)), flush=True)
         results, leaks_e1, leaks_ctx, rewrites = [], 0, 0, 0
+        n_min = min(len(x) for x in src_sets)
         steps_chunk = int(round(CHUNK_MS / DT))
         for text in texts:
             net = E1Net(len(text), s_mode=s_mode)
@@ -235,6 +277,14 @@ def main(opts: dict) -> None:
                 r = b.observe(CHUNK_MS, raster)
                 # Вход E1: спайки 20 клеток популяции слова за кусок, по шагам E1 случайно.
                 counts = torch.stack([(r[x] * CHUNK_MS / 1000.0).round().sum() for x in src_sets]).long().cpu()   # [P]
+                if norm:
+                    # Выравнивание по числу клеток слова (norm=1): клеток схождения у слов
+                    # 125–207, и без выравнивания фон крупнейшей популяции (В, 207) перевешивал
+                    # до ответа коры (~100 мс) — ячейки защёлкивались на «В» (контроль ревизии,
+                    # 2026-12-04, зерно 1). Прореживание до размера наименьшей популяции:
+                    # убирает смещение по размеру, масштаб входа почти прежний (одна правка).
+                    keep = torch.tensor([n_min / len(x) for x in src_sets])
+                    counts = torch.binomial(counts.float(), keep).long()
                 wc_seq = torch.zeros(steps_chunk, P)
                 for j in range(P):
                     if int(counts[j]):

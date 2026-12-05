@@ -63,6 +63,14 @@ def main(o: dict) -> None:
         a, zz = n.off[p]
         x = rn[a:zz]
         print(f"  {p}: {float(x.mean()):6.2f} Гц (медиана {float(x.median()):5.2f}, молчат {float((x == 0).float().mean()) * 100:3.0f}%)")
+    # Получатели SNr → MD (этап «б») и их окружение.
+    for name in ("md", "trn_md"):
+        x = r[b.areas[name].E.start:b.areas[name].E.start + b.areas[name].E.size]
+        print(f"  {name}: {float(x.mean()):6.2f} Гц (молчат {float((x == 0).float().mean()) * 100:3.0f}%)")
+    for name in ("prefrontal", "goal"):
+        if name in b.areas and b.areas[name].layers is not None:
+            e = b.areas[name].layers["L23"]["E"]
+            print(f"  {name} L2/3 E: {float(r[e.start:e.start + e.size].mean()):6.2f} Гц")
     cort = r[torch.cat([s.reshape(-1) for s in z.cortex_src]).unique()]
     print(f"  пул коры: {float(cort.mean()):.2f} Гц (заложено {z.net and 2.1})")
 

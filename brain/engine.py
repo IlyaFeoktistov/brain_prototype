@@ -2991,7 +2991,13 @@ class SpikingBrain:
                 sizes = [(L, self.areas[a].layers[L]["E"].size) for a in net["cortex"]["areas"] if a in self.areas
                          for L in net["cortex"]["layers"]]
                 net = dict(net, cortex_rest_hz=sum(target[L] * n for L, n in sizes) / sum(n for _, n in sizes))
-                c = LindahlZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex)
+                # Дофамин правила кора → MSN (этап «в») — от клеток VTA мозга; норма — частота VTA наяву.
+                from brain import anatomy
+
+                vta = self.areas.get("vta")
+                vta_cells = torch.arange(vta.E.start, vta.E.start + vta.E.size, device=self.device) if vta else None
+                c = LindahlZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex,
+                                vta_cells, anatomy.RATES_HZ["vta"])
             else:
                 c = circuit.TypedCircuit(net, area, self.cfg.dt_ms, self.device, self.generator,
                                          compact, capacity=self.cfg.event_capacity)
@@ -3952,7 +3958,13 @@ class SpikingBrain:
         use_graph = self.device.type == "cuda"
         self.set_clock()
 
-        key = (self.plasticity, self.dc_on, self.us_on, self.teach_on)
+        for c in self.circuits.values():
+            # Сети зон со своей пластичностью (bg_pfc, этап «в») учатся вместе с мозгом; граф — по ключу.
+            if getattr(c, "follow_brain", False):
+                c.learning = self.plasticity
+
+        key = (self.plasticity, self.dc_on, self.us_on, self.teach_on,
+               tuple(bool(getattr(c, "learning", False)) for c in self.circuits.values()))
 
         if use_graph and key not in self._graphs:
             self._graphs[key] = self._capture(self.plasticity)

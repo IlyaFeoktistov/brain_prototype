@@ -26,7 +26,10 @@ thalamus) — моторная петля, её не трогаем.
     коры мозга со своей динамикой;
   - прочие входы авторов (EA → GPe TA, EI → GPe TI, EF → GF, ES → SNr — вход вне коры) — их пуассон
     с постоянной частотой, как у авторов;
-  - дофамин — норма авторов (tata_dop = 0) [заглушка: связь с VTA мозга — этап «в», ISSUES];
+  - дофамин в свойствах клеток — норма авторов (tata_dop = 0) [заглушка: тонус клеток от VTA мозга — ISSUES 51];
+  - этап «в»: синапсы кора → MSN (C1 → D1, C2 → D2, только AMPA — как у авторов правила) — у каждой пары
+    «клетка коры — MSN» свой вес-множитель g (1 — вес авторов), учится по STDE Gurney, Humphries & Redgrave
+    2015 (класс Stde ниже); дофамин — концентрация в стриатуме от спайков VTA мозга.
   - вход мозга в мВ (ext_mv: вещества и пр.) клеткам сети не идёт — путей в зону нет [стык].
 
 Шаг без синхронизаций с процессором (пишется в CUDA Graph): спайки сети — плотным списком постоянной
@@ -45,6 +48,75 @@ from brain.lindahl_net import DT, Net, _substeps
 DATA = Path(__file__).resolve().parent.parent / "data" / "anatomy"
 
 CORTEX_INPUTS = ("C1", "C2", "CF", "CS")
+# Пластичные входы коры (этап «в»): вход авторов → популяция MSN, D2 ли.
+PLASTIC_INPUTS = {"C1": ("M1", False), "C2": ("M2", True)}
+
+
+class Stde:
+    """
+    Трёхфакторное правило кора → MSN: Gurney, Humphries & Redgrave 2015 (PLoS Biol,
+    https://doi.org/10.1371/journal.pbio.1002034; код ModelDB 184175 — STDE_Shen_batch.m, make_stde_pars.m;
+    перенос сверен с рис. 7 — tools/gurney_stde.py, тот же порядок шагов). Модель: срезы и данные Shen et al.
+    2008 (мышь), правило — феноменологическое.
+
+    Синапс (i, k) — k-я клетка коры входа i (вход i — 1-1 к своей MSN). Пре-след S_pos клетки коры (τ 20 мс),
+    пост-след S_neg MSN (τ 20 мс); пригодности: pos += S_pos на пост-спайк, neg += S_neg на пре-спайк, обе
+    спадают с τ 0.3 с; дофамин DA → доля «высокого» α = min(1, NK_max·DA^ρ/(DA^ρ + θ^ρ)); k̂ = α·k̂_hi +
+    (1 − α)·k̂_lo (свои у D1 и D2); dg/dt = LR·(pos·k̂_pos + neg·k̂_neg); g ∈ [0, 5·среднее авторов].
+    Вес авторов — проводимость AMPA, среднее 0.4·6.8687/6 = 0.458; у нас g — множитель веса входа Lindahl
+    (1 — вес авторов), поэтому Δg_нашего = Δg_авторов / 0.458; потолок 5.
+
+    Дофамин: у авторов DA — концентрация без единиц, тоника 3, фазический скачок φ 20, спад к тонике с
+    τ 20 мс. Здесь DA даёт VTA мозга: спайк каждой клетки VTA прибавляет q, концентрация спадает к 0 с той же
+    τ; q выбран так, чтобы покой VTA (anatomy.RATES_HZ, 4.5 Гц наяву — Grace & Bunney 1984) давал тонику
+    авторов: q = 3 / (4.5 Гц · 0.02 с) [стык: масштаб — по норме авторов]. Скачок авторов 20 — ~0.6
+    добавочного спайка на клетку VTA разом. Дофамин VTA, а не SNc: SNc в мозге нет [стык].
+    """
+
+    TAU_PRE = TAU_POST = 0.02      # s_stdp_elgibility.tau_pos / tau_neg, с (make_stde_pars.m)
+    TAU_ELIG = 0.3                 # tau_elig_pos = tau_elig_neg, с
+    LR = 0.65                      # D1 и D2
+    K_HAT = {False: (1.3, -0.4, 0.0, -0.5),     # D1: k̂_pos hi, lo, k̂_neg hi, lo
+             True: (0.35, 0.3, -0.85, 0.3)}     # D2
+    NK = {False: (1.2, 6.0, 1.2), True: (1.4, 1.8, 1.0)}   # NK_rho, NK_theta, NK_max
+    DA_TONIC, TAU_DA = 3.0, 0.02
+    G_MEAN_AUTH = 0.4 * 6.8687 / 6.0
+    G_MAX = 5.0
+
+    def __init__(self, src: torch.Tensor, post: torch.Tensor, d2: bool, dt_s: float, device):
+        self.src, self.post, self.dt = src, post, dt_s          # src [n_i, K] — номер в пуле; post [n_i] — MSN
+        sh = src.shape
+        self.g = torch.ones(sh, device=device)
+        self.pos = torch.zeros(sh, device=device)
+        self.neg = torch.zeros(sh, device=device)
+        self.s_neg = torch.zeros(sh[0], device=device)
+        self.kp_hi, self.kp_lo, self.kn_hi, self.kn_lo = self.K_HAT[d2]
+        self.rho, self.theta, self.nkmax = self.NK[d2]
+        self.scale = self.LR * dt_s / self.G_MEAN_AUTH
+
+    def alpha(self, da: torch.Tensor) -> torch.Tensor:
+        nk = da.clamp(min=0.0) ** self.rho
+        return (self.nkmax * nk / (nk + self.theta ** self.rho)).clamp(max=1.0)
+
+    def step(self, s_pos: torch.Tensor, pre: torch.Tensor, post: torch.Tensor, da: torch.Tensor) -> None:
+        """s_pos, pre — пре-след и пре-спайки пула (уже с этим шагом); post — спайки MSN сети [N]; da [1]."""
+
+        pre_ik = pre.index_select(0, self.src.reshape(-1)).view_as(self.g)
+        self.neg.add_(self.s_neg[:, None] * pre_ik)
+        self.neg.mul_(1.0 - self.dt / self.TAU_ELIG)
+        p = post.index_select(0, self.post).to(self.g.dtype)
+        self.s_neg.add_(p)
+        sp = s_pos.index_select(0, self.src.reshape(-1)).view_as(self.g)
+        self.pos.add_(sp * p[:, None])
+        self.s_neg.mul_(1.0 - self.dt / self.TAU_POST)
+        self.pos.mul_(1.0 - self.dt / self.TAU_ELIG)
+        a = self.alpha(da)
+        kp = a * self.kp_hi + (1 - a) * self.kp_lo
+        kn = a * self.kn_hi + (1 - a) * self.kn_lo
+        self.g.add_((self.pos * kp + self.neg * kn) * self.scale).clamp_(0.0, self.G_MAX)
+
+    STATE = ("g", "pos", "neg", "s_neg")
+
 # Спайков сети за подшаг 0.1 мс, не больше: в покое ~2 (MSN 9492 × ~0.5 Гц, FSI 200 × 15, GPe 165 × 40,
 # STN 49 × 10, SNr 94 × 30 Гц → ~1.6 за 0.1 мс); с запасом на залпы. Сверх — счётчик dropped.
 SPIKE_CAPACITY = 64
@@ -89,7 +161,7 @@ class LindahlZone:
     """
 
     def __init__(self, net: dict, area, dt: float, device: torch.device, generator: torch.Generator,
-                 cortex_cells: torch.Tensor):
+                 cortex_cells: torch.Tensor, vta_cells: torch.Tensor | None = None, vta_rest_hz: float = 4.5):
         self.area, self.device, self.dt = area, device, dt
         self.substeps = round(dt / DT)
         if abs(self.substeps * DT - dt) > 1e-9:
@@ -112,16 +184,45 @@ class LindahlZone:
         self.cortex_rest_hz = rest_hz = float(net["cortex_rest_hz"])
         pool = cortex_cells.cpu()
         self.cortex_k = {}
-        in_cells, in_idx = [], []
+        in_cells, in_idx, pool_index = [], [], []
         for p in CORTEX_INPUTS:
             a, z = n.in_off[p]
             k = max(1, round(mean_rate(par["node"][p]) / rest_hz))
             self.cortex_k[p] = k
             pick = torch.randint(0, len(pool), (z - a, k), generator=g)
             in_cells.append(pool[pick])
+            pool_index.append(pick)
             in_idx.append(torch.arange(a, z) - n.N)
+        self._pool_index = pool_index
         self.cortex_src = [c.to(device) for c in in_cells]          # [n_in, K] номера клеток мозга
         self.cortex_dst = [i.to(device) for i in in_idx]            # номера входов (от 0 = первый вход)
+
+        # --- этап «в»: пластичные синапсы кора → MSN (Stde), дофамин от VTA мозга ---
+        self.pool = pool.to(device)
+        self.learning = False             # движок ставит = мозг.plasticity перед прогоном (граф — по ключу)
+        # Учится ли зона вместе с мозгом: net["learn"] (по умолчанию нет — на покое правило дрейфует,
+        # ISSUES 51); False — опыт сам ставит learning (tools/bg_pfc_learn.py).
+        self.follow_brain = bool(net.get("learn", False))
+        self.stde, self.plastic_dst = {}, {}
+        self.vta = vta_cells.to(device) if vta_cells is not None else None
+        self.da = torch.full((1,), Stde.DA_TONIC, device=device)
+        self.da_q = Stde.DA_TONIC / (vta_rest_hz * Stde.TAU_DA)   # на спайк клетки VTA (доля ядра · N)
+        self.s_pre = torch.zeros(len(pool), device=device)
+        ampa = n.in_rc == 0
+        for idx, p in enumerate(CORTEX_INPUTS):
+            if p not in PLASTIC_INPUTS or self.vta is None:
+                continue
+            a, z = n.in_off[p]
+            # MSN входа i — цель его синапса AMPA (вход 1-1)
+            sel = ampa & (n.in_src >= a - n.N) & (n.in_src < z - n.N)
+            post = torch.empty(z - a, dtype=torch.long, device=device)
+            post[n.in_src[sel] - (a - n.N)] = n.in_tgt[sel]
+            self.stde[p] = Stde(self._pool_index[idx].to(device), post, PLASTIC_INPUTS[p][1], dt * 1e-3, device)
+            self.plastic_dst[p] = (a - n.N, z - n.N)
+        # синапсы входов AMPA пластичных входов — вес учится (NMDA — как у авторов, без правила)
+        self.in_learned = torch.zeros_like(n.in_src, dtype=torch.bool)
+        for p, (a, z) in self.plastic_dst.items():
+            self.in_learned |= ampa & (n.in_src >= a) & (n.in_src < z)
         # прочие входы — постоянный пуассон авторов
         rate = torch.zeros(n.M - n.N, dtype=torch.float64)
         for p in n.inputs:
@@ -169,6 +270,9 @@ class LindahlZone:
         out.update({f"stp_{k}": n.stp[k].clone() for k in ("x", "y", "u", "last")})
         out["k"] = self.k.clone()
         out["dropped"] = self.dropped.clone()
+        out["da"], out["s_pre"] = self.da.clone(), self.s_pre.clone()
+        for p, r in self.stde.items():
+            out.update({f"stde_{p}_{k}": getattr(r, k).clone() for k in Stde.STATE})
         return out
 
     def load_state_dict(self, state: dict) -> None:
@@ -179,6 +283,14 @@ class LindahlZone:
             n.stp[k].copy_(state[f"stp_{k}"])
         self.k.copy_(state["k"])
         self.dropped.copy_(state["dropped"])
+        # Состояния до этапа «в» (кэши мозга) — без правила: веса авторов, следы пусты.
+        if "da" in state:
+            self.da.copy_(state["da"])
+            self.s_pre.copy_(state["s_pre"])
+        for p, r in self.stde.items():
+            for k in Stde.STATE:
+                if f"stde_{p}_{k}" in state:
+                    getattr(r, k).copy_(state[f"stde_{p}_{k}"])
         self.v.copy_(n.V[0, self.order].float())
 
     # ------------------------------------------------------------------
@@ -228,31 +340,58 @@ class LindahlZone:
         flat = ((slot * 6 + n.rc[j]) * B + bj) * N + n.tgt[j]
         n.ring.view(-1).index_add_(0, flat, val.to(n.ring.dtype))
 
-    def _deliver_inputs(self, cin: torch.Tensor, k: torch.Tensor) -> None:
-        """Как Net._deliver (входы): все синапсы входов разом, 1-1, статические."""
+    def _deliver_inputs(self, cin: torch.Tensor, k: torch.Tensor, extra: torch.Tensor | None = None) -> None:
+        """Как Net._deliver (входы): все синапсы входов разом, 1-1, статические. extra [1, входов] —
+        прибавка выученных весов (Σ (g − 1)·спайк) к синапсам AMPA пластичных входов."""
 
         n = self.net
         N, D = n.N, n.D
         slot = (k + n.in_dl) % D
         base = (slot * 6 + n.in_rc) * N + n.in_tgt
-        val = cin[0, n.in_src].to(torch.float64) * n.in_w
+        c = cin[0, n.in_src]
+        if extra is not None:
+            c = c + torch.where(self.in_learned, extra[0, n.in_src], 0.0)
+        val = c.to(torch.float64) * n.in_w
         n.ring.view(-1).index_add_(0, base, val.to(n.ring.dtype))
 
-    def cortex_counts(self, brain_spikes: torch.Tensor) -> torch.Tensor:
-        """Спайки попугаев коры за прошлый шаг мозга [1, входов]."""
+    def cortex_counts(self, brain_spikes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Спайки попугаев коры за прошлый шаг мозга [1, входов] и прибавка выученных весов (или None)."""
 
         cin = torch.zeros(1, self.n_in, dtype=torch.float64, device=self.device)
         s = brain_spikes.to(torch.float64)
         for src, dst in zip(self.cortex_src, self.cortex_dst):
             cin[0, dst] = s[src].sum(1)
-        return cin
+        if not self.stde:
+            return cin, None
+        extra = torch.zeros(1, self.n_in, dtype=torch.float64, device=self.device)
+        sp = s.index_select(0, self.pool)
+        for p, r in self.stde.items():
+            a, z = self.plastic_dst[p]
+            pre = sp.index_select(0, r.src.reshape(-1)).view(r.src.shape)
+            extra[0, a:z] = ((r.g.to(torch.float64) - 1.0) * pre).sum(1)
+        return cin, extra
+
+    def _learn(self, brain_spikes: torch.Tensor, spikes: torch.Tensor) -> None:
+        """Шаг правила (Stde): пре — спайки пула прошлого шага мозга (те, что доставлены), пост — спайки
+        сети за этот шаг; дофамин — от спайков VTA прошлого шага."""
+
+        dt = self.dt * 1e-3
+        if self.vta is not None:
+            vta = brain_spikes.index_select(0, self.vta).float().mean()
+            self.da.add_(self.da_q * vta).mul_(1.0 - dt / Stde.TAU_DA)
+        if not (self.learning and self.stde):
+            return
+        pre = brain_spikes.index_select(0, self.pool).float()
+        self.s_pre.add_(pre).mul_(1.0 - dt / Stde.TAU_PRE)
+        for r in self.stde.values():
+            r.step(self.s_pre, pre, spikes, self.da)
 
     def step(self, ext_mv: torch.Tensor, fired_prev: torch.Tensor,
              brain_spikes: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Шаг мозга: substeps шагов авторов (Net.step); спайки коры прошлого шага мозга — в первом."""
 
         n = self.net
-        cortex = self.cortex_counts(brain_spikes)
+        cortex, extra = self.cortex_counts(brain_spikes)
         spikes = torch.zeros(n.N, dtype=torch.bool, device=self.device)
         for j in range(self.substeps):
             V, u, gs, spk = _substeps(n.P, n.V, n.u, n.gs, n.izh, n.erev, n.dopf, n.nact, n.sact, n.dec,
@@ -269,10 +408,11 @@ class LindahlZone:
                 cin = cin + torch.poisson(self.lam_cortex)
             elif j == 0:
                 cin = cin + cortex
-            self._deliver_inputs(cin, self.k)
+            self._deliver_inputs(cin, self.k, extra if (j == 0 and not self.poisson_cortex) else None)
             self._deliver_net(spk, t_now, self.k)
             self.k.add_(1)
             spikes |= spk[0]
+        self._learn(brain_spikes, spikes)
         out = spikes.index_select(0, self.order)
         self.v.copy_(n.V[0].index_select(0, self.order).float())
         return self.v, out

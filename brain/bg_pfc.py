@@ -169,7 +169,8 @@ class LindahlZone:
         par = load_par(net)
         seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator, device=generator.device))
         dev = str(device)
-        self.net = n = Net(par, seed, dev, int(net.get("nsub", 10)), B=1)
+        fast = bool(net.get("fp32", False))         # cfg.circuit_fp32 — ускорение под флагом
+        self.net = n = Net(par, seed, dev, int(net.get("nsub", 10)), B=1, compile_=fast, fp32=fast)
         sa, sz = n.off["SN"]
         if sz != n.N:
             raise ValueError("BG Lindahl: SNr должна быть последней популяцией сети")
@@ -394,8 +395,8 @@ class LindahlZone:
         cortex, extra = self.cortex_counts(brain_spikes)
         spikes = torch.zeros(n.N, dtype=torch.bool, device=self.device)
         for j in range(self.substeps):
-            V, u, gs, spk = _substeps(n.P, n.V, n.u, n.gs, n.izh, n.erev, n.dopf, n.nact, n.sact, n.dec,
-                                      n.nsub, DT / n.nsub)
+            V, u, gs, spk = n._sub(n.P, n.V, n.u, n.gs, n.izh, n.erev, n.dopf, n.nact, n.sact, n.dec,
+                                   n.nsub, DT / n.nsub)
             slot = self.k % n.D
             ring_slot = n.ring.index_select(0, slot).squeeze(0)
             n.gs.copy_(gs + ring_slot.to(gs.dtype))

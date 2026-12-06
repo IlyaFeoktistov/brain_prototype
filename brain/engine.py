@@ -2990,7 +2990,7 @@ class SpikingBrain:
                 target = {l: e for l, e, *_ in self.cfg.column_target_hz}
                 sizes = [(L, self.areas[a].layers[L]["E"].size) for a in net["cortex"]["areas"] if a in self.areas
                          for L in net["cortex"]["layers"]]
-                net = dict(net, cortex_rest_hz=sum(target[L] * n for L, n in sizes) / sum(n for _, n in sizes))
+                net = dict(net, fp32=self.cfg.circuit_fp32, cortex_rest_hz=sum(target[L] * n for L, n in sizes) / sum(n for _, n in sizes))
                 # Дофамин правила кора → MSN (этап «в») — от клеток VTA мозга; норма — частота VTA наяву.
                 from brain import anatomy
 

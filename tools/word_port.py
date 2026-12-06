@@ -43,6 +43,7 @@ def build(opts: dict):
     cfg.organs = tuple(x for x in opts.get("organs", "words").split(",") if x)
     cfg.words_psp_mv = float(opts.get("psp", cfg.words_psp_mv))
     cfg.words_k = int(opts.get("k", cfg.words_k))
+    cfg.circuit_fp32 = bool(int(opts.get("fp32", 0)))     # ускорение сетей зон под флагом
     mind = Mind(cfg)
     mind.cfg.autosave = False
     return mind, mind.brain

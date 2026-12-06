@@ -400,7 +400,8 @@ export function Chooser({ brains, onClose, info }: { brains: Brains; onClose?: (
   const [preview, setPreview] = useState<{ total: number; min: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [seed, setSeed] = useState(1);
-  const [chosen, setChosen] = useState<Record<string, boolean>>({});
+  // Быстрые сети зон (circuit_fp32) — по умолчанию включены: точность сверена, мозг в 2 раза быстрее.
+  const [chosen, setChosen] = useState<Record<string, boolean>>({ circuit_fp32: true });
   // Что включать в мозг (органы, BrainConfig.organs): минимум для чата — порт
   // слов; весь мозг — глаз, ухо, рука и порт слов.
   const [organs, setOrgans] = useState<Record<string, boolean>>({ eye: true, ear: true, hand: true, words: true });

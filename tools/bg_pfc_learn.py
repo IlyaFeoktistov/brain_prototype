@@ -32,7 +32,7 @@ from brain.body import Words
 def setup(o: dict):
     seed = int(o.get("seed", 1))
     torch.manual_seed(seed)
-    mind, b = word_port.build({"seed": seed, "size": "small", "fp32": o.get("fp32", 0)})
+    mind, b = word_port.build({"seed": seed, "size": "small", "fp32": o.get("fp32", 1)})
     b.cfg.event_overflow = "warn"
     b.load_state_dict(torch.load(o["cache"], map_location=b.device, weights_only=False))
     b.plasticity = False

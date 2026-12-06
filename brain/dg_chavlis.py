@@ -208,13 +208,16 @@ class ChavlisDG:
 
         parts = []
 
-        def add(pre, tgt, delay, tr, td, alpha, g, chan, set_mode=False):
+        def add(pre, tgt, delay, tr, td, alpha, g, chan, set_mode=False, euler=False):
+            # euler — синапсы, которые авторы считают обычным Эйлером: Synapses без implicit=True у Brian 1
+            # (шумы BC, MC, HIPP — стр. 1152, 1174, 1196; уравнение с x·(1 − j) нелинейно → EulerUpdater);
+            # остальные — implicit=True, экспоненциальный Эйлер.
             pre = np.asarray(pre, dtype=np.int64)
             k = len(pre)
             parts.append(dict(pre=pre, tgt=np.asarray(tgt, dtype=np.int64) * 3 + chan,
                               delay=np.broadcast_to(np.asarray(delay, dtype=np.int64), (k,)).copy(),
                               tr=np.full(k, tr), td=np.full(k, td), alpha=np.full(k, alpha),
-                              g=np.full(k, g), set_mode=np.full(k, set_mode)))
+                              g=np.full(k, g), set_mode=np.full(k, set_mode), euler=np.full(k, euler)))
 
         def matrix(names):
             pre_l, post_l, idx = [], [], []
@@ -263,8 +266,8 @@ class ChavlisDG:
         add(mm, bb, steps(3.0), 10.0, 130.0, 0.5, 0.35 * 1.1, NMDA)
         nb = np.arange(n_noise["BC"])
         d = np.round(cpu_rand(len(nb)) * 10.0 / SUB_DT).astype(np.int64)
-        add(nb + off["nBC"], nb // 20 + bc0 + tgt_int, d, 1.2, 4.2, 1.0, 3.5, AMPA, True)
-        add(nb + off["nBC"], nb // 20 + bc0 + tgt_int, d, 10.0, 130.0, 0.5, 2.5, NMDA, True)
+        add(nb + off["nBC"], nb // 20 + bc0 + tgt_int, d, 1.2, 4.2, 1.0, 3.5, AMPA, True, True)
+        add(nb + off["nBC"], nb // 20 + bc0 + tgt_int, d, 10.0, 130.0, 0.5, 2.5, NMDA, True, True)
         # → MC (τ 0.5/6.2, 4/100, α 0.5): GC по матрице 0.5 нС, ×1.05, 1.5 мс;
         # шум 20 × 3.8 Гц 4.7 / 4.465 нС.
         pp, qq = load_syn(mats / "syn_gm.txt")
@@ -272,8 +275,8 @@ class ChavlisDG:
         add(pp + gc0, qq + mc0 + tgt_int, steps(1.5), 4.0, 100.0, 0.5, 0.5 * 1.05, NMDA)
         nm = np.arange(n_noise["MC"])
         d = np.round(cpu_rand(len(nm)) * 10.0 / SUB_DT).astype(np.int64)
-        add(nm + off["nMC"], nm // 20 + mc0 + tgt_int, d, 0.5, 6.2, 1.0, 4.7, AMPA, True)
-        add(nm + off["nMC"], nm // 20 + mc0 + tgt_int, d, 4.0, 100.0, 0.5, 4.465, NMDA, True)
+        add(nm + off["nMC"], nm // 20 + mc0 + tgt_int, d, 0.5, 6.2, 1.0, 4.7, AMPA, True, True)
+        add(nm + off["nMC"], nm // 20 + mc0 + tgt_int, d, 4.0, 100.0, 0.5, 4.465, NMDA, True, True)
         # → HIPP: EC по матрице 0.24 нС (τ 2/11), NMDA ×1.15 (4.8/110), 3 мс;
         # шум 20 × 3 Гц 0.2 / 0.2 нС (NMDA 5/100).
         pp, qq = load_syn(mats / "syn_eh.txt")
@@ -281,8 +284,8 @@ class ChavlisDG:
         add(pp + off["ec"], qq + hp0 + tgt_int, steps(3.0), 4.8, 110.0, 0.5, 0.24 * 1.15, NMDA)
         nh = np.arange(n_noise["HIPP"])
         d = np.round(cpu_rand(len(nh)) * 10.0 / SUB_DT).astype(np.int64)
-        add(nh + off["nHIPP"], nh // 20 + hp0 + tgt_int, d, 2.0, 11.0, 1.0, 0.2, AMPA, True)
-        add(nh + off["nHIPP"], nh // 20 + hp0 + tgt_int, d, 5.0, 100.0, 0.5, 0.2, NMDA, True)
+        add(nh + off["nHIPP"], nh // 20 + hp0 + tgt_int, d, 2.0, 11.0, 1.0, 0.2, AMPA, True, True)
+        add(nh + off["nHIPP"], nh // 20 + hp0 + tgt_int, d, 5.0, 100.0, 0.5, 0.2, NMDA, True, True)
 
         def cat(key, **kw):
             return torch.as_tensor(np.concatenate([x[key] for x in parts]), **kw)
@@ -292,7 +295,9 @@ class ChavlisDG:
         self.delay = cat("delay", device=device)
         if int(self.delay.max()) >= HIST:
             raise ValueError("зубчатая Chavlis: задержка длиннее истории спайков")
-        self.decay_r = torch.exp(-SUB_DT / cat("tr", dtype=torch.float64)).to(**f)
+        euler = cat("euler", device=device)
+        tr = cat("tr", dtype=torch.float64)
+        self.decay_r = torch.where(euler.cpu(), 1.0 - SUB_DT / tr, torch.exp(-SUB_DT / tr)).to(**f)
         self.inv_td = (1.0 / cat("td", dtype=torch.float64)).to(**f)
         self.alpha = cat("alpha", **f)
         self.syn_decay_r, self.syn_inv_td, self.syn_alpha = self.decay_r, self.inv_td, self.alpha
@@ -304,7 +309,7 @@ class ChavlisDG:
         # группу), к мишеням — через grp. grouped = False — прежний счёт на каждый синапс (сверка).
         key = np.stack([cat("pre").numpy(), cat("delay").numpy(), cat("tr").numpy().view(np.int64),
                         cat("td").numpy().view(np.int64), cat("alpha").numpy().view(np.int64),
-                        cat("set_mode").numpy().astype(np.int64)], 1)
+                        cat("set_mode").numpy().astype(np.int64), cat("euler").numpy().astype(np.int64)], 1)
         uniq, first, grp = np.unique(key, axis=0, return_index=True, return_inverse=True)
         first_t = torch.as_tensor(first, device=device)
         self.grp = torch.as_tensor(grp.reshape(-1), device=device)
@@ -312,6 +317,7 @@ class ChavlisDG:
         self.n_groups = len(first)
         self.g_pre, self.g_delay = self.pre[first_t], self.delay[first_t]
         self.g_set = self.set_mode[first_t]
+        self.euler, self.g_euler = euler, euler[first_t]
         self.g_decay_r, self.g_inv_td, self.g_alpha = self.decay_r[first_t], self.inv_td[first_t], self.alpha[first_t]
         self.grouped = True
         self.dropped = torch.zeros(1, device=device)
@@ -416,14 +422,15 @@ class ChavlisDG:
 
         # 5. Синапсы: экспоненциальный Эйлер, затем приход спайков после задержки.
         if self.grouped:
-            inv_td, alpha, decay_r, delay, pre, set_mode = (self.g_inv_td, self.g_alpha, self.g_decay_r,
-                                                            self.g_delay, self.g_pre, self.g_set)
+            inv_td, alpha, decay_r, delay, pre, set_mode, euler = (self.g_inv_td, self.g_alpha, self.g_decay_r,
+                                                                   self.g_delay, self.g_pre, self.g_set, self.g_euler)
         else:
-            inv_td, alpha, decay_r, delay, pre, set_mode = (self.inv_td, self.alpha, self.decay_r,
-                                                            self.delay, self.pre, self.set_mode)
+            inv_td, alpha, decay_r, delay, pre, set_mode, euler = (self.inv_td, self.alpha, self.decay_r,
+                                                                   self.delay, self.pre, self.set_mode, self.euler)
         a = inv_td + alpha * self.r
         s_inf = alpha * self.r / a
-        self.s.copy_(s_inf + (self.s - s_inf) * torch.exp(-a * dt))
+        s_eu = self.s + dt * (alpha * self.r * (1.0 - self.s) - self.s * inv_td)
+        self.s.copy_(torch.where(euler, s_eu, s_inf + (self.s - s_inf) * torch.exp(-a * dt)))
         r = self.r * decay_r
         arrived = self.hist.view(-1).index_select(0, ((self.tick - delay) % HIST) * self.n_pre + pre)
         self.r.copy_(torch.where(arrived & set_mode, self.g.new_ones(()), r + arrived.to(self.dtype)))

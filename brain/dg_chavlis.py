@@ -295,9 +295,25 @@ class ChavlisDG:
         self.decay_r = torch.exp(-SUB_DT / cat("tr", dtype=torch.float64)).to(**f)
         self.inv_td = (1.0 / cat("td", dtype=torch.float64)).to(**f)
         self.alpha = cat("alpha", **f)
+        self.syn_decay_r, self.syn_inv_td, self.syn_alpha = self.decay_r, self.inv_td, self.alpha
         self.g = cat("g", **f)
         self.set_mode = cat("set_mode", device=device)
         self.synapses = len(self.pre)
+        # Состояние синапса (s, r) зависит только от пре-клетки, задержки и кинетики (tr, td, α, set) — не от
+        # мишени: у синапсов с одинаковым ключом оно одно. Считаем его по группам (точно то же, только раз на
+        # группу), к мишеням — через grp. grouped = False — прежний счёт на каждый синапс (сверка).
+        key = np.stack([cat("pre").numpy(), cat("delay").numpy(), cat("tr").numpy().view(np.int64),
+                        cat("td").numpy().view(np.int64), cat("alpha").numpy().view(np.int64),
+                        cat("set_mode").numpy().astype(np.int64)], 1)
+        uniq, first, grp = np.unique(key, axis=0, return_index=True, return_inverse=True)
+        first_t = torch.as_tensor(first, device=device)
+        self.grp = torch.as_tensor(grp.reshape(-1), device=device)
+        self.first = first_t
+        self.n_groups = len(first)
+        self.g_pre, self.g_delay = self.pre[first_t], self.delay[first_t]
+        self.g_set = self.set_mode[first_t]
+        self.g_decay_r, self.g_inv_td, self.g_alpha = self.decay_r[first_t], self.inv_td[first_t], self.alpha[first_t]
+        self.grouped = True
         self.dropped = torch.zeros(1, device=device)
 
         # Вход мозга (мВ) → ток в сому (пА): × входная проводимость клетки.
@@ -316,8 +332,9 @@ class ChavlisDG:
         self.v_int = self.El.clone()
         self.w_int = torch.zeros(self.n_int, **f)
         self.ref_int = torch.zeros(self.n_int, dtype=torch.long, device=self.device)
-        self.s = torch.zeros(self.synapses, **f)
-        self.r = torch.zeros(self.synapses, **f)
+        n_s = self.n_groups if self.grouped else self.synapses
+        self.s = torch.zeros(n_s, **f)
+        self.r = torch.zeros(n_s, **f)
         self.hist = torch.zeros(HIST, self.n_pre, dtype=torch.bool, device=self.device)
         self.tick = torch.zeros(1, dtype=torch.long, device=self.device)
         self.v = torch.cat([self.v_gc[:, 0], self.v_int])
@@ -325,11 +342,17 @@ class ChavlisDG:
     STATE = ("v_gc", "i_ahp", "ref_gc", "v_int", "w_int", "ref_int", "s", "r", "hist", "tick", "v")
 
     def state_dict(self) -> dict:
-        return {k: getattr(self, k).clone() for k in self.STATE}
+        out = {k: getattr(self, k).clone() for k in self.STATE}
+        if self.grouped:                       # формат файла — на синапс, как раньше
+            out["s"], out["r"] = self.s[self.grp], self.r[self.grp]
+        return out
 
     def load_state_dict(self, state: dict) -> None:
         for k in self.STATE:
-            getattr(self, k).copy_(state[k])
+            x = state[k]
+            if k in ("s", "r") and self.grouped:
+                x = x[self.first]
+            getattr(self, k).copy_(x)
 
     # ------------------------------------------------------------------
 
@@ -342,7 +365,8 @@ class ChavlisDG:
 
         n_gc, dt = self.n_gc, SUB_DT
         # 1. Токи по состоянию синапсов на начало подшага.
-        G = torch.zeros(self.n_tgt * 3, device=self.device, dtype=self.dtype).index_add_(0, self.tgt, self.s * self.g)
+        s_syn = self.s.index_select(0, self.grp) if self.grouped else self.s
+        G = torch.zeros(self.n_tgt * 3, device=self.device, dtype=self.dtype).index_add_(0, self.tgt, s_syn * self.g)
         G = G.view(self.n_tgt, 3)
         v_all = torch.cat([self.v_gc.reshape(-1), self.v_int])
         mg = 1.0 / (1.0 + self.mg_eta * torch.exp(-self.mg_gamma * v_all))
@@ -391,12 +415,18 @@ class ChavlisDG:
         self.hist.index_copy_(0, slot, torch.cat([own, ext])[None])
 
         # 5. Синапсы: экспоненциальный Эйлер, затем приход спайков после задержки.
-        a = self.inv_td + self.alpha * self.r
-        s_inf = self.alpha * self.r / a
+        if self.grouped:
+            inv_td, alpha, decay_r, delay, pre, set_mode = (self.g_inv_td, self.g_alpha, self.g_decay_r,
+                                                            self.g_delay, self.g_pre, self.g_set)
+        else:
+            inv_td, alpha, decay_r, delay, pre, set_mode = (self.inv_td, self.alpha, self.decay_r,
+                                                            self.delay, self.pre, self.set_mode)
+        a = inv_td + alpha * self.r
+        s_inf = alpha * self.r / a
         self.s.copy_(s_inf + (self.s - s_inf) * torch.exp(-a * dt))
-        r = self.r * self.decay_r
-        arrived = self.hist.view(-1).index_select(0, ((self.tick - self.delay) % HIST) * self.n_pre + self.pre)
-        self.r.copy_(torch.where(arrived & self.set_mode, self.g.new_ones(()), r + arrived.to(self.dtype)))
+        r = self.r * decay_r
+        arrived = self.hist.view(-1).index_select(0, ((self.tick - delay) % HIST) * self.n_pre + pre)
+        self.r.copy_(torch.where(arrived & set_mode, self.g.new_ones(()), r + arrived.to(self.dtype)))
         self.tick.add_(1)
         return own
 

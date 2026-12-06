@@ -109,7 +109,7 @@ class LindahlZone:
 
         # --- входы коры: попугай i = сумма спайков K клеток коры ---
         g = torch.Generator().manual_seed(seed + 1)
-        rest_hz = float(net["cortex_rest_hz"])
+        self.cortex_rest_hz = rest_hz = float(net["cortex_rest_hz"])
         pool = cortex_cells.cpu()
         self.cortex_k = {}
         in_cells, in_idx = [], []

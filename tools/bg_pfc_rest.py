@@ -72,7 +72,7 @@ def main(o: dict) -> None:
             e = b.areas[name].layers["L23"]["E"]
             print(f"  {name} L2/3 E: {float(r[e.start:e.start + e.size].mean()):6.2f} Гц")
     cort = r[torch.cat([s.reshape(-1) for s in z.cortex_src]).unique()]
-    print(f"  пул коры: {float(cort.mean()):.2f} Гц (заложено {z.net and 2.1})")
+    print(f"  пул коры: {float(cort.mean()):.2f} Гц (K под {z.cortex_rest_hz:.2f})")
 
 
 if __name__ == "__main__":

@@ -2983,6 +2983,14 @@ class SpikingBrain:
                 pool = [self.areas[a].layers[L]["E"] for a in net["cortex"]["areas"] if a in self.areas
                         for L in net["cortex"]["layers"]]
                 cortex = torch.cat([torch.arange(p.start, p.start + p.size) for p in pool]).to(self.device)
+                # Частота покоя пула для K — по данным, не замер мозга: цели E колонки
+                # (cfg.column_target_hz; L2/3 — человек, Le Van Quyen 2016) по долям слоёв в пуле.
+                # Сверка: кортикостриарные клетки M1 обезьяны в покое 3.4 ± 3.6 Гц, n 85
+                # (Pasquereau & Turner 2011, табл. 1, https://doi.org/10.1093/cercor/bhq217).
+                target = {l: e for l, e, *_ in self.cfg.column_target_hz}
+                sizes = [(L, self.areas[a].layers[L]["E"].size) for a in net["cortex"]["areas"] if a in self.areas
+                         for L in net["cortex"]["layers"]]
+                net = dict(net, cortex_rest_hz=sum(target[L] * n for L, n in sizes) / sum(n for _, n in sizes))
                 c = LindahlZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex)
             else:
                 c = circuit.TypedCircuit(net, area, self.cfg.dt_ms, self.device, self.generator,

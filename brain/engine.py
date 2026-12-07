@@ -1742,7 +1742,15 @@ class SpikingBrain:
 
                 if spec.name == "cn" and name == "I->E" and index is not None:
                     index = self._cn_d_stellate_out(area, index)
-                self._connect(f"{spec.name}: {name}", pre, post, built, (w * root, w * root), pre_index=index)
+                proj = self._connect(f"{spec.name}: {name}", pre, post, built, (w * root, w * root), pre_index=index)
+
+                if proj is not None and name == "I->E" and spec.name in cfg.vogels_areas:
+                    # Пластичность торможения ядра (Vogels et al. 2011, https://doi.org/10.1126/science.1211095):
+                    # норма — частота покоя зоны по данным (anatomy.RATES_HZ); потолок — vogels_nucleus_cap ×
+                    # врождённый вес (в ядре свой масштаб веса, не мВ колонки).
+                    proj.vogels = True
+                    proj.vogels_target = e_hz
+                    proj.cap = cfg.vogels_nucleus_cap * abs(w * root)
 
         # Входы клетки колонки, которые в модели есть явно (таламус, другие
         # колонки): их вычитают из внешнего входа (_external_minus_modeled).
@@ -4274,12 +4282,11 @@ class SpikingBrain:
         if not self.plasticity:
             return
 
-        target = self.cfg.inhibitory_target_hz
-
         for proj in self.projections:
             if not getattr(proj, "vogels", False):
                 continue
 
+            target = getattr(proj, "vogels_target", self.cfg.inhibitory_target_hz)
             pre = rates.index_select(0, proj.pre.flatten().long()).view(proj.pre.shape) / 100.0
             post = (rates[proj.post.slice] - target)[:, None] / 100.0
             proj.weight.sub_(self.cfg.inhibitory_rate * pre * post).clamp_(-proj.cap, 0.0)

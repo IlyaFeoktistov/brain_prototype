@@ -332,6 +332,7 @@ class TypedCircuit:
         # CA3 ~10 спайков на шаг.
         self.max_fired = min(n, 4096)
         self.stdp = None
+        self.in_state = False
         self.learning = False
         self.follow_brain = False
         if net.get("stdp"):
@@ -397,6 +398,93 @@ class TypedCircuit:
         self.stdp = st
         self.follow_brain = True
         self.clock_ms = 0.0
+
+    def add_spike_input(self, pre_cells: torch.Tensor, k: int, psp_mv: float, tau_ms: float,
+                        fac: tuple | None, rest_hz: float) -> None:
+        """
+        Вход клеток другой зоны синапсами сети (PathwaySpec.circuit_synapses) — на главные клетки: у каждой k
+        случайных источников; проводимость AMPA (реверсия 0), спад tau_ms; Δg — при которой ВПСП клетки модели из
+        покоя (v = vr, u = 0) = psp_mv (бисекция тем же RK4); облегчение fac = (p0, a, τ мс, степень) — множитель
+        (p/p0)^степень по p до прибавки, p += a(1 − p) на спайк, p → p0 с τ (Prince et al. 2021, models.eMF_synapses).
+        Фон авторов уже несёт этот вход в покое (их сеть без входных зон): средний ток пути при частоте покоя
+        rest_hz вычитается из тока клетки. Задержка — 1 мс (как связи сети).
+        """
+
+        dev, npc = self.device, self.size[self.names[0]]
+        n_pre = len(pre_cells)
+        self.npc_in = npc
+        g = torch.Generator(device=dev).manual_seed(int(n_pre) * 7919 + k)
+        k = min(k, n_pre)
+        self.in_pre_cells = pre_cells
+        self.in_idx = torch.argsort(torch.rand(npc, n_pre, generator=g, device=dev), dim=1)[:, :k].contiguous()
+        self.in_decay = 1.0 - self.dt / tau_ms
+        # Δg на спайк (нС): ВПСП главной клетки из покоя = psp_mv.
+        self.in_g = self._unit_conductance(psp_mv, tau_ms)
+        p0, a, tau_f, expo = fac if fac is not None else (1.0, 0.0, 1.0, 0.0)
+        self.in_fac = (float(p0), float(a), math.exp(-self.dt / float(tau_f)), float(expo))
+        # Средний множитель облегчения в покое (пуассон rest_hz): p в стационаре E[p] из p̄ = p0 + (p̄(1−a) + a − p0)·
+        # e^(−ISI/τ) при среднем ISI — достаточно для вычитания покоя [приближение].
+        isi = 1000.0 / max(rest_hz, 1e-6)
+        e = math.exp(-isi / float(tau_f)) if fac is not None else 0.0
+        p_bar = (p0 * (1 - e) + a * e) / (1 - (1 - a) * e) if fac is not None else 1.0
+        mult_rest = (p_bar / p0) ** expo if fac is not None else 1.0
+        g_rest = k * rest_hz / 1000.0 * self.in_g * mult_rest * tau_ms
+        self.in_rest_pa = g_rest * (0.0 - float(self.vr[0])) if g_rest > 0 else 0.0
+        self.in_state = True
+        print(f"сеть зоны: вход синапсами — {k} на клетку, Δg {self.in_g:.3f} нС (ВПСП {psp_mv} мВ), "
+              f"ток покоя {self.in_rest_pa:.1f} пА вычитается", flush=True)
+        self._reset_spike_input()
+
+    def _reset_spike_input(self) -> None:
+        dev, npc = self.device, self.size[self.names[0]]
+        self.in_gmf = torch.zeros(npc, device=dev)
+        self.in_p = torch.full((len(self.in_pre_cells),), self.in_fac[0], device=dev)
+        self.in_queue = torch.zeros(max(1, self.delay_steps - 1), len(self.in_pre_cells), dtype=torch.bool, device=dev)
+
+    def _unit_conductance(self, psp_mv: float, tau_ms: float) -> float:
+        """Δg, при которой ВПСП главной клетки модели из покоя = psp_mv (бисекция, float64)."""
+        i = 0
+        names = ("C", "k", "vr", "vt", "a", "b", "gL", "EL", "VT", "dT")
+        saved = {x: getattr(self, x) for x in names}
+        for x in names:
+            setattr(self, x, saved[x][i:i + 1].double())
+        h = self.dt / self.substeps
+
+        def peak(g0: float) -> float:
+            v, u, gg, top = self.vr.clone(), torch.zeros_like(self.vr), g0, 0.0
+            for _ in range(int(10 * tau_ms / self.dt) + 200):
+                for _ in range(self.substeps):
+                    v, u = self._membrane(v, u, -gg * (v - E_AMPA), h)
+                top = max(top, float(v - self.vr))
+                gg *= 1.0 - self.dt / tau_ms
+            return top
+
+        lo, hi = 0.0, 1.0
+        while peak(hi) < psp_mv:
+            hi *= 2.0
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            lo, hi = (mid, hi) if peak(mid) < psp_mv else (lo, mid)
+        for x in names:
+            setattr(self, x, saved[x])
+        return 0.5 * (lo + hi)
+
+    def _spike_input_step(self, brain_spikes: torch.Tensor) -> torch.Tensor:
+        """Проводимость входа синапсами на главные клетки за шаг (нС)."""
+        spk = brain_spikes.index_select(0, self.in_pre_cells) > 0
+        if self.delay_steps > 1:
+            slot = self.tick % self.in_queue.shape[0]
+            arrived = self.in_queue.index_select(0, slot).squeeze(0)
+            self.in_queue.index_copy_(0, slot, spk[None])
+        else:
+            arrived = spk
+        p0, a, decay, expo = self.in_fac
+        p = p0 + (self.in_p - p0) * decay
+        mult = (p / p0) ** expo if expo else torch.ones_like(p)
+        self.in_p.copy_(p + arrived * a * (1.0 - p))
+        hit = torch.where(arrived, mult, 0.0)
+        self.in_gmf.mul_(self.in_decay).add_(hit[self.in_idx].sum(1) * self.in_g)
+        return self.in_gmf
 
     def pp_weights(self) -> torch.Tensor:
         """Веса синапсов PC → PC (как wt у авторов)."""
@@ -471,12 +559,16 @@ class TypedCircuit:
             self.last_post = torch.full((n + 1,), never, dtype=torch.long, device=dev)
             self.last_arr = torch.full((n + 1,), never, dtype=torch.long, device=dev)
             self.dw.zero_()
+        if self.in_state:
+            self._reset_spike_input()
 
     STATE = ("v", "u", "ref", "su", "sx", "G", "queue", "ext", "tick", "type_rate", "last_spike")
     STDP_STATE = ("wm", "dw", "last_post", "last_arr")
+    INPUT_STATE = ("in_gmf", "in_p", "in_queue")
 
     def _state_keys(self) -> tuple:
-        return self.STATE + (self.STDP_STATE if self.stdp is not None else ())
+        return (self.STATE + (self.STDP_STATE if self.stdp is not None else ())
+                + (self.INPUT_STATE if self.in_state else ()))
 
     def state_dict(self) -> dict:
         return {k: getattr(self, k).clone() for k in self._state_keys()}
@@ -694,12 +786,18 @@ class TypedCircuit:
         g_e = torch.zeros(self.n, device=dev).index_add_(0, cells, torch.where(exc, live, 0.0))
         g_i = torch.zeros(self.n, device=dev).index_add_(0, cells, torch.where(exc, 0.0, live))
 
+        if self.in_state:
+            # Вход синапсами сети (мшистые волокна → пирамидные): проводимость AMPA главным клеткам.
+            g_e = torch.cat([g_e[: self.npc_in] + self._spike_input_step(brain_spikes), g_e[self.npc_in:]])
+
         # 4. Фон: lognormal × U(0, 1), потолок; новый каждую 1 мс.
         if self.has_background:
             self.ext.copy_(torch.where(self.tick % self.per_ms == 0, self._background(), self.ext))
         # Вход мозга — сверх его величины при частотах покоя источников: фон
         # авторов — уже весь внешний вход клетки в покое.
         drive = self.ext + (ext_mv - self.rest_mv) * self.gain
+        if self.in_state:
+            drive = torch.cat([drive[: self.npc_in] - self.in_rest_pa, drive[self.npc_in:]])
 
         # 5. Мембрана: подшаги RK4; рефрактерность — с прошлого шага.
         h = self.dt / self.substeps

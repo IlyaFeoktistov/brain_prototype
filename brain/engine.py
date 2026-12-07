@@ -1768,6 +1768,7 @@ class SpikingBrain:
                     self.cortical_inputs[pop.name] = self.cortical_inputs.get(pop.name, 0) + 1
 
         seen_keys: dict[str, int] = {}
+        self._circuit_inputs: list = []
 
         for path in cfg.pathways:
             key = f"path:{path.src}->{path.dst}:{path.name}"
@@ -1842,9 +1843,13 @@ class SpikingBrain:
             elif path.psp_mv is None:
                 raise ValueError(f"путь {path.src} -> {path.dst} без данных: нет psp_mv, и это не путь между колонками")
 
+            if path.circuit_synapses:
+                # Возбуждающая часть — синапсами сети получателя (_init_circuits), путь мозга — только на тормозные.
+                self._circuit_inputs.append((path, pre, post))
+                proj = None
             # Путь по карте реле (TRN ↔ LGN): входы — ближайшие по месту.
             index = self._lgn_local(self.areas[path.mapped], pre, post, min(k, pre.size)) if path.mapped else None
-            proj = self._connect(
+            proj = None if path.circuit_synapses else self._connect(
                 path.name or f"{path.src} -> {path.dst}", pre, post, k,
                 weight, plastic=path.plastic, cap=path.cap,
                 modulator=path.modulator, ach_suppressed=path.ach_suppressed,
@@ -3026,6 +3031,14 @@ class SpikingBrain:
                                          compact, capacity=self.cfg.event_capacity)
                 c.set_input_gain(self.tau_m, self.tau_syn)
                 c.set_rest_input(self._rest_input(area), self.cfg.circuit_input_scale)
+                from brain import anatomy
+
+                for path, pre, post in getattr(self, "_circuit_inputs", []):
+                    if path.dst != spec.name:
+                        continue
+                    fac = next((f[2:] for f in self.cfg.nucleus_fac if f[0] == path.src and f[1] in (path.dst, post.name)), None)
+                    c.add_spike_input(torch.arange(pre.start, pre.start + pre.size, device=self.device), path.k,
+                                      path.psp_mv, path.circuit_tau_ms, fac, anatomy.RATES_HZ.get(path.src, 1.0))
             cells = area.cells
             self.noise_gain[cells] = 0.0
             self.adapt_b[cells] = 0.0

@@ -625,7 +625,15 @@ def pathways(cfg) -> list[PathwaySpec]:
         # EC → зубчатая — синапсы сети Chavlis (brain/dg_chavlis.py): на 12
         # дистальных ветвей гранулярных и на HIPP по матрицам авторов, не путь
         # мозга. EC → корзинчатые у авторов нет (путь цикла 34 снят).
-        _path("dentate", "ca3", 46, 1.0, k_data_inhibitory=4100, psp_inhibitory_mv=0.3),
+        # Мшистые волокна на пирамидные — синапсами сети CA3 (circuit_synapses): в масштабе фона авторов
+        # (circuit_input_scale) 1 мВ детонатора делился на весь вход покоя клетки (~27 мВ от EC) — ~3 пА, CA3 не
+        # отвечала на слово (CHAT_PLAN шаг 5 (в), цикл 4). Спад EPSC мшистого синапса ~6 мс (Jonas, Major &
+        # Sakmann 1993, https://doi.org/10.1113/jphysiol.1993.sp019959, крыса, срез [сверить DOI и число]).
+        # Выключено: так CA3 отвечает на слово, но и в покое судороги (11 за 20 с, PC 5.5 Гц) — у нас одна
+        # гранулярная бьёт ~230 пирамидных (46 × 10 000 / 2000) против ~15 у крысы: ветвление ×15 при малой DG
+        # (CHAT_PLAN шаг 5 (в), цикл 5).
+        _path("dentate", "ca3", 46, 1.0, k_data_inhibitory=4100, psp_inhibitory_mv=0.3,
+              circuit_synapses=False, circuit_tau_ms=6.0),
         _path("entorhinal", "ca3", 200, 0.1, k_data=3600, plastic=True, modulator="acetylcholine",
               k_data_inhibitory=3300, psp_inhibitory_mv=0.1),
         _path("ca3", "ca1", 200, 0.13, k_data=20000, plastic=True, modulator="acetylcholine", ach_suppressed=True,

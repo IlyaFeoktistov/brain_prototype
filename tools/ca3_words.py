@@ -49,6 +49,9 @@ def run(b, port, o: dict) -> None:
         b.observe(off - read, port.hear(None, off - read))
         resp[w].append(r / read)
     print(f"мозг и опыт: {time.time() - t0:.0f} с; слов {nw} × {reps}", flush=True)
+    # CA3 PC по предъявлениям: ответ на каждое или редкие общие вспышки (шаг 5 (в), цикл 9).
+    per = sorted(float(x[sel["ca3"]].mean()) for w in range(nw) for x in resp[w])
+    print("CA3 PC по предъявлениям, Гц: " + " ".join(f"{x:.2f}" for x in per), flush=True)
     for n, s in sel.items():
         base = rest[s]
         rel, mean_hz = [], []

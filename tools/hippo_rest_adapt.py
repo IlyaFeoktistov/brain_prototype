@@ -72,6 +72,12 @@ def main(o: dict) -> None:
     b.plasticity = False
     if o.get("cache"):
         torch.save(b.state_dict(), o["cache"])
+    if o.get("then") == "words":
+        # Опыт со словами на этом же мозге (кэш с правкой путей в мозг по умолчанию не загрузится).
+        import ca3_words
+        print(f"сборка и адаптация {time.time() - t0:.0f} с", flush=True)
+        ca3_words.run(b, port, o)
+        return
     print(f"сборка и адаптация {time.time() - t0:.0f} с; вес PC → PC {float(b.circuits['ca3'].pp_weights().mean()):.4f}", flush=True)
     c = b.circuits["ca3"]
     sel = {"prefrontal": b.areas["prefrontal"].layers["L23"]["E"].slice, "goal": b.areas["goal"].layers["L23"]["E"].slice,

@@ -21,8 +21,14 @@ ZONES = ("association", "entorhinal", "dentate", "ca3", "ca1")
 
 
 def main(o: dict) -> None:
-    t0 = time.time()
     b, _, port = setup(o)
+    run(b, port, o)
+
+
+def run(b, port, o: dict) -> None:
+    """Опыт на готовом мозге (так же из tools/hippo_rest_adapt.py then=words — сборка с правкой путей)."""
+    t0 = time.time()
+    b.plasticity = False
     c = b.circuits["ca3"]
     sel = {}
     for n in ZONES:

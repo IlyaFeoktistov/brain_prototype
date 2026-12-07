@@ -48,7 +48,8 @@ def by_source(b, area, r: torch.Tensor) -> dict[str, torch.Tensor]:
 
 def main(o: dict) -> None:
     b, _, port = setup(o)
-    ec = b.areas["entorhinal"]
+    # area= — зона (по умолчанию EC); у CA3 — пирамидные (первые npc клеток E) и тормозные отдельно.
+    ec = b.areas[o.get("area", "entorhinal")]
     on, read, off = word_port.ON_MS, word_port.READ_MS, word_port.OFF_MS
     nw, reps = int(o.get("words", 4)), int(o.get("reps", 3))
     silent = []
@@ -65,17 +66,22 @@ def main(o: dict) -> None:
     dw = {w: {k: v - base[k] for k, v in by_source(b, ec, torch.stack(words[w]).mean(0)).items()} for w in range(nw)}
     e0 = float(r0[ec.E.slice].mean())
     print(f"EC E: тишина {e0:.2f} Гц, слово {[round(float(torch.stack(words[w]).mean(0)[ec.E.slice].mean()), 2) for w in range(nw)]}")
-    E = slice(0, ec.E.size)
-    for k in base:
-        d = torch.stack([dw[w][k][E] for w in range(nw)])
-        cs = []
-        for i in range(nw):
-            for j in range(i + 1, nw):
-                a, c = d[i] - d[i].mean(), d[j] - d[j].mean()
-                den = float(a.norm() * c.norm())
-                cs.append(float((a * c).sum()) / den if den > 0 else float("nan"))
-        print(f"  {k:24s} в тишине {float(base[k][E].mean()):7.2f} мВ; прибавка на слово {float(d.mean()):+6.2f} мВ "
-              f"(разброс по клеткам {float(d.std(1).mean()):.2f}); корр. прибавок между словами {sum(cs) / len(cs):.2f}")
+    groups = {"E": slice(0, ec.E.size)}
+    if ec.name in b.circuits:
+        groups["тормозные"] = slice(ec.E.size, ec.E.size + ec.I.size)
+    for gname, E in groups.items():
+      print(f" {gname}: частота тишина {float(r0[ec.cells][E].mean()):.2f} Гц, слово "
+            f"{float(torch.stack([torch.stack(words[w]).mean(0) for w in range(nw)]).mean(0)[ec.cells][E].mean()):.2f}")
+      for k in base:
+          d = torch.stack([dw[w][k][E] for w in range(nw)])
+          cs = []
+          for i in range(nw):
+              for j in range(i + 1, nw):
+                  a, c = d[i] - d[i].mean(), d[j] - d[j].mean()
+                  den = float(a.norm() * c.norm())
+                  cs.append(float((a * c).sum()) / den if den > 0 else float("nan"))
+          print(f"  {k:24s} в тишине {float(base[k][E].mean()):7.2f} мВ; прибавка на слово {float(d.mean()):+6.2f} мВ "
+                f"(разброс по клеткам {float(d.std(1).mean()):.2f}); корр. прибавок между словами {sum(cs) / len(cs):.2f}")
 
 
 if __name__ == "__main__":

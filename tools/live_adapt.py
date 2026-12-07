@@ -1,11 +1,12 @@
 """
 Шаг 5 (в), цикл 6: мозг подстраивается при жизни. Сборка и адаптация как в tools/hippo_rest_adapt.py, затем
 «жизнь» — life окон по 1 с: мозг слышит слова (случайное слово ON_MS, пауза до OFF_MS), вся пластичность мозга;
-после каждого окна гомеостаз и пластичность торможения Vogels (cfg.vogels_areas += vogels=, частоты окна).
+после каждого окна гомеостаз; пластичность торможения Vogels (cfg.vogels_areas += vogels=) — по спайкам каждый шаг
+(rule=spike) или по частотам окна (rule=rate).
 Каждые 10 окон — частоты EC, DG, CA3 и максимум окна 5 мс PC CA3 (судороги). В конце — опыт со словами
 (tools/ca3_words.run): избирательность EC, DG, CA3.
 
-    PYTHONPATH=tools:. .venv/bin/python tools/live_adapt.py [seed=1] [life=40] [vogels=entorhinal] [reps=4]
+    PYTHONPATH=tools:. .venv/bin/python tools/live_adapt.py [seed=1] [life=40] [vogels=entorhinal] [rule=spike] [reps=4]
 """
 
 from __future__ import annotations
@@ -31,6 +32,8 @@ def main(o: dict) -> None:
     cfg.seed, cfg.size, cfg.organs, cfg.circuit_fp32 = seed, "small", ("words",), True
     extra = tuple(x for x in o.get("vogels", "entorhinal").split(",") if x)
     cfg.vogels_areas = tuple(cfg.vogels_areas) + extra
+    # rule=spike — правило Vogels по спайкам каждый шаг (cfg.vogels_rule), rate — по частотам окна.
+    cfg.vogels_rule = o.get("rule", "spike")
     mind = Mind(cfg)
     mind.cfg.autosave = False
     b = mind.brain

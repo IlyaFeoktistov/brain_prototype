@@ -2504,6 +2504,11 @@ class SpikingBrain:
                 p.cap = self.cfg.learned_cap_psp * p.us_mean
         # Пути блока Diehl & Cook (cfg.dc_paths): веса меняет _dc, STDP их не трогает.
         self.dc = [p for p in self.projections if p.name in self.cfg.dc_paths]
+        # Пути ядер с правилом Vogels по спайкам (cfg.vogels_rule == "spike"): веса меняет _vogels каждый шаг.
+        self.vogels_spike = [p for p in self.projections if hasattr(p, "vogels_target")] \
+            if self.cfg.vogels_rule == "spike" else []
+        for p in self.vogels_spike:
+            p.vogels_w0 = float(p.weight.float().abs().mean())
         for p in self.dc:
             p.plastic = False
             p.dc_mean = float(p.weight.mean())
@@ -3117,6 +3122,9 @@ class SpikingBrain:
                 self.dc_post[p.post.slice] = True
             self.v_t_base = self.v_t.clone()
         self.dc_on = False
+        if getattr(self, "vogels_spike", None):
+            # Следы правила Vogels по спайкам (_vogels): +1 на спайк, τ cfg.vogels_tau_ms.
+            self.vg_x = z()
         # Обучение с учителем (cfg.us_*, _us) и сам учитель (зажим спайков группы).
         self.us_on = False
         self.teach_on = False
@@ -3759,6 +3767,9 @@ class SpikingBrain:
         if self.dc_on:
             self._dc()
 
+        if plastic and self.vogels_spike:
+            self._vogels()
+
         if self.us_on:
             self._us()
 
@@ -3909,6 +3920,25 @@ class SpikingBrain:
         # Адаптивный порог: θ = v_t − v_t_base растёт со спайком, спадает к 0.
         theta = (self.v_t - self.v_t_base) * math.exp(-dt / cfg.dc_theta_tau_ms) + cfg.dc_theta_mv * fired_post
         self.v_t.copy_(torch.where(self.dc_post, self.v_t_base + theta, self.v_t))
+
+    def _vogels(self) -> None:
+        """
+        Шаг правила Vogels et al. 2011 (https://doi.org/10.1126/science.1211095) по спайкам на путях
+        self.vogels_spike, как в коде авторов: спайк тормозной пре — сила += η·(x_post − α), спайк поста —
+        сила += η·x_pre; x — следы спайков (+1, τ vogels_tau_ms), α = 2·ρ₀·τ (ρ₀ — норма зоны). Сила — в долях
+        врождённого веса пути (vogels_w0), вес отрицательный, в пределах [−cap, 0].
+        """
+
+        cfg = self.cfg
+        self.vg_x.mul_(math.exp(-cfg.dt_ms / cfg.vogels_tau_ms)).add_(self.spikes)
+        for p in self.vogels_spike:
+            post = p.post.slice
+            pre = p.pre.flatten().long()
+            alpha = 2.0 * p.vogels_target / 1000.0 * cfg.vogels_tau_ms
+            fired_pre = self.spikes.index_select(0, pre).view(p.pre.shape)
+            x_pre = self.vg_x.index_select(0, pre).view(p.pre.shape)
+            up = fired_pre * (self.vg_x[post] - alpha)[:, None] + x_pre * self.spikes[post][:, None]
+            p.weight.sub_((cfg.vogels_eta * p.vogels_w0 * up).to(p.weight.dtype)).clamp_(-p.cap, 0.0)
 
     def dc_normalize(self) -> None:
         """Сумма весов каждой клетки поста на путях блока Diehl & Cook — к исходной (у авторов — перед каждым примером)."""
@@ -4283,7 +4313,7 @@ class SpikingBrain:
             return
 
         for proj in self.projections:
-            if not getattr(proj, "vogels", False):
+            if not getattr(proj, "vogels", False) or getattr(proj, "vogels_w0", None) is not None:
                 continue
 
             target = getattr(proj, "vogels_target", self.cfg.inhibitory_target_hz)
@@ -4302,7 +4332,7 @@ class SpikingBrain:
         "v", "i_syn", "i_inh", "i_ngf", "ngf_mf", "i_nmda", "nmda_mf", "i_dend", "dend_plateau", "adapt", "refractory", "spikes",
         "trace_pre", "trace_pre_rise", "ltp_kernel", "trace_post", "counts", "eligibility",
         "eligibility_scale", "dropped", "bias", "t_h", "kick_current", "kick_left", "stp_x", "stp_ca", "stp_p", "stp_u4", "stp_x4", "inh_gain",
-        "chemistry", "tick", "mf_rate", "v_t", "dc_pre", "dc_post1", "dc_post2", "bg_fast", "bg_slow",
+        "chemistry", "tick", "mf_rate", "v_t", "dc_pre", "dc_post1", "dc_post2", "vg_x", "bg_fast", "bg_slow",
     )
 
     def _snapshot(self) -> dict:

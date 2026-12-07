@@ -42,6 +42,19 @@ def main(o: dict) -> None:
             print(f"без пути {src} → {dst}: путей {len(ps)} → {len(kept)}", flush=True)
             return kept
         anatomy.pathways = without
+    if o.get("setk"):
+        # setk=src:dst:k — у пути построено k входов (остальное до k_data — среднее поле); k = k_data — без поля.
+        import dataclasses
+        from brain import anatomy
+        src2, dst2, k2 = o["setk"].split(":")
+        full2 = anatomy.pathways
+
+        def with_k(c):
+            ps = full2(c)
+            out = [dataclasses.replace(p, k=int(k2)) if (p.src == src2 and p.dst == dst2) else p for p in ps]
+            print(f"путь {src2} → {dst2}: построено {k2}", flush=True)
+            return out
+        anatomy.pathways = with_k
     mind = Mind(cfg)
     mind.cfg.autosave = False
     b = mind.brain

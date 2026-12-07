@@ -1096,7 +1096,7 @@ class SpikingBrain:
         # синапсы устают, как построенные — × средний ресурс клеток источника.
         self.mf_stp = torch.zeros(Q + 1, P + 1, dtype=torch.bool, device=dev)
         self.mf_stp_on = False
-        stp_pairs = {(src, dst) for src, dst, *_ in self.cfg.nucleus_stp}
+        stp_pairs = {(src, dst) for src, dst, *_ in self.cfg.nucleus_stp + self.cfg.nucleus_fac}
 
         for post, pre, coeff, rate, ach, slow in terms:
             q, i = post_index[(post.start, post.size)], pre_index[(pre.start, pre.size)]
@@ -2597,6 +2597,24 @@ class SpikingBrain:
         # Пути на ветки дендрита (обратные пути коры, SOM → E).
         dendritic = [p for p in net if getattr(p, "dendrite", False)]
         suppressed = [p for p in net if getattr(p, "ach_suppressed", False)]
+        # Облегчение путей (cfg.nucleus_fac): у клеток источника нет депрессии, stp_x — множитель (p/p0)^степень
+        # (ядро доставки умножает вес на stp_x / (1 − U), U = 0).
+        fac_cells, fac_params = [], []
+        cfg, dt = self.cfg, self.cfg.dt_ms
+        for src, dst, p0, a, tau, expo in cfg.nucleus_fac:
+            if src not in self.areas:
+                continue
+            if any(s == src for s, *_ in cfg.nucleus_stp):
+                raise ValueError(f"nucleus_fac: у {src} и депрессия, и облегчение — состояние у клетки одно")
+            cells = self.areas[src].E
+            self.stp_u_cell[cells.slice] = 0.0
+            self.stp_recover[cells.slice] = 0.0
+            fac_cells.append(torch.arange(cells.start, cells.start + cells.size, device=self.device))
+            fac_params.append(torch.tensor([[p0, a, math.exp(-dt / tau), expo]], device=self.device).expand(cells.size, 4))
+        self.fac_on = bool(fac_cells)
+        self.fac_cells = torch.cat(fac_cells) if fac_cells else torch.zeros(0, dtype=torch.long, device=self.device)
+        self.fac_params = torch.cat(fac_params) if fac_params else torch.zeros(0, 4, device=self.device)
+        self.stp_p = self.fac_params[:, 0].clone()
         self.dendrite_syn = None
         self.ach_mask = None
         # Оба признака постоянны внутри пути: ядро доставки (brain/csrc)
@@ -2606,8 +2624,8 @@ class SpikingBrain:
         paths = sorted((p for p in net if p.weight.numel()), key=lambda p: p.offset)
         # Кратковременная депрессия путей ядер (cfg.nucleus_stp): ресурс — у
         # клетки-источника (stp_x), прочие выходы этих клеток — без истощения.
-        stp_sources = {src for src, *_ in self.cfg.nucleus_stp}
-        stp_paths = {(src, dst) for src, dst, *_ in self.cfg.nucleus_stp}
+        stp_sources = {src for src, *_ in self.cfg.nucleus_stp + self.cfg.nucleus_fac}
+        stp_paths = {(src, dst) for src, dst, *_ in self.cfg.nucleus_stp + self.cfg.nucleus_fac}
 
         def no_depletion(p) -> bool:
             # Получатель в nucleus_stp — зона («gpi») или популяция («ca3.E»).
@@ -3662,6 +3680,12 @@ class SpikingBrain:
             self.tc_rate.add_((self.spikes.float() / cfg.dt_ms - self.tc_rate) * (cfg.dt_ms / cfg.tc_missing_tau_ms))
         self.stp_x.add_((1.0 - self.stp_x) * self.stp_recover)
         self.stp_x.sub_(self.stp_u_cell * self.stp_x * self.spikes)
+        if self.fac_on:
+            # Облегчение (cfg.nucleus_fac): p → p0; множитель спайка этого шага — по p до прибавки.
+            p0, a, decay, expo = self.fac_params.unbind(1)
+            p = p0 + (self.stp_p - p0) * decay
+            self.stp_x.index_copy_(0, self.fac_cells, (p / p0) ** expo)
+            self.stp_p.copy_(p + self.spikes.index_select(0, self.fac_cells) * a * (1.0 - p))
         # Усиление торможения: каждый спайк E поднимает, медленно
         # возвращается к 1 (в равновесии 1 + шаг · τ · частота).
         self.inh_gain.sub_(1.0).mul_(self.decay_inh_gain).add_(1.0)
@@ -4257,7 +4281,7 @@ class SpikingBrain:
     _DYNAMIC = (
         "v", "i_syn", "i_inh", "i_ngf", "ngf_mf", "i_nmda", "nmda_mf", "i_dend", "dend_plateau", "adapt", "refractory", "spikes",
         "trace_pre", "trace_pre_rise", "ltp_kernel", "trace_post", "counts", "eligibility",
-        "eligibility_scale", "dropped", "bias", "t_h", "kick_current", "kick_left", "stp_x", "stp_ca", "stp_u4", "stp_x4", "inh_gain",
+        "eligibility_scale", "dropped", "bias", "t_h", "kick_current", "kick_left", "stp_x", "stp_ca", "stp_p", "stp_u4", "stp_x4", "inh_gain",
         "chemistry", "tick", "mf_rate", "v_t", "dc_pre", "dc_post1", "dc_post2", "bg_fast", "bg_slow",
     )
 

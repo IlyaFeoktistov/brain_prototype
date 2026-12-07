@@ -3985,6 +3985,10 @@ class SpikingBrain:
             else:
                 self._chunk(self.plasticity)
 
+            for circ in self.circuits.values():
+                # Веса STDP сетей зон (CA3: раз в 1000 мс, как у CARLsim) — вне графа, по часам куска.
+                if getattr(circ, "learning", False) and hasattr(circ, "advance_clock"):
+                    circ.advance_clock(self.CHUNK)
 
             if self.on_chunk is not None and time.perf_counter() - self._watched_at >= self.watch_seconds:
                 self._watched_at = time.perf_counter()

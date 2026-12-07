@@ -170,6 +170,10 @@ class TypedCircuit:
         # Шаги мозга на 1 мс (фон и задержка авторов — по 1 мс).
         self.per_ms = max(1, round(1.0 / dt))
         refractory = per_cell("refractory_ms")
+        self.ref_ms = refractory
+        # Проверка ядра CARLsim6 feat/ca3net (JK_CA3_SNN, kernel_findFiring): спайк засчитывается, только
+        # если с прошлого засчитанного прошло больше refractory_ms (у сети авторов CA3; поле spike_ref_check).
+        self.spike_ref_check = bool(net.get("spike_ref_check", False))
         self.ref_steps = torch.round(refractory / dt).clamp(min=1).to(torch.int32)
         self.substeps = max(1, math.ceil(dt / RK4_MAX_MS - 1e-9))
 
@@ -327,11 +331,89 @@ class TypedCircuit:
         # Выстреливших за шаг — не больше (остальные в dropped); при покое
         # CA3 ~10 спайков на шаг.
         self.max_fired = min(n, 4096)
+        self.stdp = None
+        self.learning = False
+        self.follow_brain = False
+        if net.get("stdp"):
+            self._init_stdp(net, links, g_off)
         self.reset_state()
         # мВ входа мозга → пА (set_input_gain; до вызова — 1) и вход мозга
         # при частотах покоя источников, мВ (set_rest_input; до вызова — 0).
         self.gain = torch.ones(n, device=device)
         self.rest_mv = torch.zeros(n, device=device)
+
+    def _init_stdp(self, net: dict, links: list, g_off: list) -> None:
+        """
+        STDP PC → PC авторов (setESTDP, ExpCurve; поле stdp сети) по ядру CARLsim6 feat/ca3net, как в эталоне
+        tools/ca3_kopsick.py (контроль авторов воспроизведён: 40/65/95 предъявлений → 68.4/88.8/90.5% против
+        59.5/87.1/87.7, CHAT_PLAN шаг 5):
+          - вес на синапс (множитель wm к весу связи, начальный 1 = вес авторов 0.625), потолок связи;
+          - время t — шаг доставки (у CARLsim спайк засчитан и доставлен в одну мс: наш шаг прихода
+            соответствует их мс спайка, у пре и у поста одинаково); выстрелившие PC — t_post = t, затем LTP по
+            входящим: Δ += A₊·e^(−(t − t_прихода)/τ₊) при t − t_прихода > 0; затем доставка, у её синапсов LTD:
+            Δ += A₋·e^(−(t − t_post)/τ₋) при t − t_post ≥ 0 (у авторов A₋ > 0 — симметричное правило); вклад при
+            Δt/τ < 25; ближайший сосед (последние времена);
+          - вес += Δ раз в update_ms (CARLsim по умолчанию 1000 мс) — advance_clock, вне графа CUDA.
+        Учится, когда learning (движок ставит = пластичность мозга, follow_brain).
+        """
+
+        main = self.names[0]
+        key = f"{main}->{main}"
+        st = net["stdp"][key]
+        li = next(i for i, link in enumerate(links) if link["pre"] == main and link["post"] == main)
+        dev, npc = self.device, self.size[main]
+        self.a_plus, self.inv_tp = float(st["a_plus"]), 1.0 / float(st["tau_plus_ms"])
+        self.a_minus, self.inv_tm = float(st["a_minus"]), 1.0 / float(st["tau_minus_ms"])
+        self.update_ms = float(st["update_ms"])
+        self.w0, self.wmax = float(links[li]["weight"]), float(links[li]["weight_max"])
+        self.pp_g0, self.npc = g_off[li], npc
+        total = self.synapses + self.dummies
+        sg = self.syn_g
+        self.is_pp = (sg >= self.pp_g0) & (sg < self.pp_g0 + npc)
+        # Входящие синапсы PC → PC каждой PC — строки ширины max_in (пусто — фиктивный синапс), строка npc —
+        # пустая (на неё указывают пустые места списка выстреливших).
+        syn = self.is_pp.nonzero(as_tuple=True)[0]
+        post = sg.index_select(0, syn) - self.pp_g0
+        order = torch.sort(post, stable=True).indices
+        post, syn = post[order], syn[order]
+        cnt = torch.bincount(post, minlength=npc)
+        width = int(cnt.max())
+        first = torch.cumsum(cnt, 0) - cnt
+        rank = torch.arange(len(post), device=dev) - first.index_select(0, post)
+        self.in_tab = torch.full((npc + 1, width), self.synapses, dtype=torch.int32, device=dev)
+        self.in_tab[post, rank] = syn.int()
+        del syn, post, order, rank
+        self.n_pp = int(cnt.sum())
+        # Выстреливших PC за шаг в LTP — не больше (остальные в stdp_dropped); покой CA3 — единицы на шаг.
+        self.ltp_cap = min(npc, 512)
+        self.wm = torch.ones(total, device=dev)
+        self.dw = torch.zeros(total, device=dev)
+        self.stdp = st
+        self.follow_brain = True
+        self.clock_ms = 0.0
+
+    def pp_weights(self) -> torch.Tensor:
+        """Веса синапсов PC → PC (как wt у авторов)."""
+        return self.wm[self.is_pp] * self.w0
+
+    def set_pp_weights(self, w: torch.Tensor) -> None:
+        self.wm[self.is_pp] = w / self.w0
+
+    def advance_clock(self, steps: int) -> None:
+        """
+        Прожито steps шагов (вызывает движок между кусками графа или опыт): на каждой границе update_ms —
+        вес += Δ, [0, потолок], Δ = 0 (updateSynapticWeights CARLsim). У движка граница — с точностью до
+        куска графа (CHUNK шагов, 5 мс из 1000).
+        """
+
+        if self.stdp is None:
+            return
+        before = self.clock_ms
+        self.clock_ms += steps * self.dt
+        if int(self.clock_ms // self.update_ms + 1e-9) > int(before // self.update_ms + 1e-9):
+            w = (self.wm * self.w0 + self.dw).clamp(0.0, self.wmax) / self.w0
+            self.wm.copy_(torch.where(self.is_pp, w, self.wm))
+            self.dw.zero_()
 
     @staticmethod
     def _p(link: dict, groups: dict, sizes: dict) -> float:
@@ -362,15 +444,30 @@ class TypedCircuit:
         self.tick = torch.zeros(1, dtype=torch.long, device=dev)
         self.dropped = torch.zeros(1, device=dev)
         self.type_rate = torch.zeros(len(self.names), device=dev)
+        # Времена — в шагах (int64: float32 теряет 0.5 мс после ~2 ч жизни); «не было» — далёкое прошлое.
+        never = -(1 << 40)
+        self.last_spike = torch.full((n,), never, dtype=torch.long, device=dev)
+        self.stdp_dropped = torch.zeros(1, device=dev)
+        if self.stdp is not None:
+            # Шаг последнего спайка поста и прихода пре (строка n — «не было», для пустых мест).
+            self.last_post = torch.full((n + 1,), never, dtype=torch.long, device=dev)
+            self.last_arr = torch.full((n + 1,), never, dtype=torch.long, device=dev)
+            self.dw.zero_()
 
-    STATE = ("v", "u", "ref", "su", "sx", "G", "queue", "ext", "tick", "type_rate")
+    STATE = ("v", "u", "ref", "su", "sx", "G", "queue", "ext", "tick", "type_rate", "last_spike")
+    STDP_STATE = ("wm", "dw", "last_post", "last_arr")
+
+    def _state_keys(self) -> tuple:
+        return self.STATE + (self.STDP_STATE if self.stdp is not None else ())
 
     def state_dict(self) -> dict:
-        return {k: getattr(self, k).clone() for k in self.STATE}
+        return {k: getattr(self, k).clone() for k in self._state_keys()}
 
     def load_state_dict(self, state: dict) -> None:
-        for k in self.STATE:
-            getattr(self, k).copy_(state[k])
+        # Сохранённое до STDP (без весов и времён) — остальное как при сборке.
+        for k in self._state_keys():
+            if k in state:
+                getattr(self, k).copy_(state[k])
 
     # ------------------------------------------------------------------
 
@@ -491,6 +588,34 @@ class TypedCircuit:
 
     # ------------------------------------------------------------------
 
+    def _background(self) -> torch.Tensor:
+        """Фон авторов на 1 мс: lognormal(μ, σ типа) × U(0, 1) пА, потолок."""
+        fresh = torch.exp(self.mu + self.sigma * torch.randn(self.n, device=self.device))
+        fresh = (fresh * torch.rand(self.n, device=self.device)).clamp(max=self.cap)
+        if self.bg_scale != 1.0:
+            fresh = self.bg_mean + (fresh - self.bg_mean) * self.bg_scale
+        return fresh
+
+    def _ltp(self, arrived: torch.Tensor, t: torch.Tensor) -> None:
+        """LTP: засчитанные PC — по входящим PC → PC, Δt = t − t_прихода > 0 (приходы шага ещё не учтены)."""
+        npc = self.npc
+        pc = arrived[:npc]
+        pcs = torch.nonzero_static(pc, size=self.ltp_cap, fill_value=npc).squeeze(1)
+        self.stdp_dropped.add_((pc.sum() - self.ltp_cap).clamp(min=0))
+        rows = self.in_tab.index_select(0, pcs).long().reshape(-1)
+        pre = self.stp_pre.index_select(0, self.syn_s.index_select(0, rows))
+        dt = (t - self.last_arr.index_select(0, pre)).float() * self.dt
+        ok = (dt > 0) & (dt * self.inv_tp < 25.0)
+        self.dw.index_add_(0, rows, torch.where(ok, self.a_plus * torch.exp(-dt * self.inv_tp), 0.0))
+
+    def _ltd(self, syn: torch.Tensor, t: torch.Tensor) -> None:
+        """LTD (у авторов тоже «+»): приход пре по синапсам PC → PC, Δt = t − t_post ≥ 0."""
+        pp = self.is_pp.index_select(0, syn)
+        post = torch.where(pp, self.syn_g.index_select(0, syn) - self.pp_g0, self.n)
+        dt = (t - self.last_post.index_select(0, post)).float() * self.dt
+        ok = pp & (dt >= 0) & (dt * self.inv_tm < 25.0)
+        self.dw.index_add_(0, syn, torch.where(ok, self.a_minus * torch.exp(-dt * self.inv_tm), 0.0))
+
     def step(self, ext_mv: torch.Tensor, fired_prev: torch.Tensor,
              brain_spikes: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -523,11 +648,25 @@ class TypedCircuit:
         fired = torch.nonzero_static(arrived, size=self.max_fired, fill_value=self.n).squeeze(1)
         self.dropped.add_((arrived.sum() - self.max_fired).clamp(min=0))
 
+        learn = self.stdp is not None and self.learning
+        if learn:
+            # Шаг прихода; засчитанные PC этого шага — t_post и LTP до доставки (как у CARLsim).
+            t_now = self.tick
+            arrived_pad = torch.cat([arrived, torch.zeros(1, dtype=torch.bool, device=dev)])
+            self.last_post.copy_(torch.where(arrived_pad, t_now, self.last_post))
+            self._ltp(arrived, t_now)
+
         if self.compact:
             syn, _ = self.table.compact(fired, self.dropped)
         else:
             syn, _ = self.table.events(fired)
-        self.G.index_add_(0, self.syn_g.index_select(0, syn), eff.index_select(0, self.syn_s.index_select(0, syn)))
+        val = eff.index_select(0, self.syn_s.index_select(0, syn))
+        if self.stdp is not None:
+            val = val * self.wm.index_select(0, syn)
+        self.G.index_add_(0, self.syn_g.index_select(0, syn), val)
+        if learn:
+            self._ltd(syn, t_now)
+            self.last_arr.copy_(torch.where(arrived_pad, t_now, self.last_arr))
 
         if self.topo:
             self._missing_step(arrived, u, x)
@@ -539,11 +678,7 @@ class TypedCircuit:
 
         # 4. Фон: lognormal × U(0, 1), потолок; новый каждую 1 мс.
         if self.has_background:
-            fresh = torch.exp(self.mu + self.sigma * torch.randn(self.n, device=dev))
-            fresh = (fresh * torch.rand(self.n, device=dev)).clamp(max=self.cap)
-            if self.bg_scale != 1.0:
-                fresh = self.bg_mean + (fresh - self.bg_mean) * self.bg_scale
-            self.ext.copy_(torch.where(self.tick % self.per_ms == 0, fresh, self.ext))
+            self.ext.copy_(torch.where(self.tick % self.per_ms == 0, self._background(), self.ext))
         # Вход мозга — сверх его величины при частотах покоя источников: фон
         # авторов — уже весь внешний вход клетки в покое.
         drive = self.ext + (ext_mv - self.rest_mv) * self.gain
@@ -581,6 +716,11 @@ class TypedCircuit:
         # последнем подшаге 1 мс; у нас шаг 0.5 мс, спайк в начале шага иначе
         # давал второй через 0.5 мс).
         self.ref.copy_(torch.where(refr, self.ref - 1, torch.where(spikes, self.ref_steps, self.ref)))
+
+        if self.spike_ref_check:
+            # JK_CA3_SNN: спайк ближе refractory_ms к прошлому засчитанному не засчитан (мембрана уже сброшена).
+            spikes = spikes & ((self.tick - self.last_spike).float() * self.dt > self.ref_ms)
+            self.last_spike.copy_(torch.where(spikes, self.tick, self.last_spike))
 
         self.v.copy_(v)
         self.u.copy_(uu)

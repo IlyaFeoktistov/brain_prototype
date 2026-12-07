@@ -113,6 +113,15 @@ def main(project: str) -> None:
         "background_cap_pa": 10000.0,
         "groups": groups,
         "links": list(links.values()),
+        # STDP PC → PC: setESTDP(PC, PC, true, STANDARD, ExpCurve(0.0529829545454545, 20, 0.0529829545454545,
+        # 20)) того же generateCONFIGStateSTP.h — симметричное (оба «+»), вес раз в 1000 мс (CARLsim по
+        # умолчанию); контроль авторов воспроизведён эталоном (tools/ca3_formation.py, CHAT_PLAN шаг 5).
+        "stdp": {"CA3_Pyramidal->CA3_Pyramidal": {"a_plus": 0.0529829545454545, "tau_plus_ms": 20.0,
+                                                  "a_minus": 0.0529829545454545, "tau_minus_ms": 20.0,
+                                                  "update_ms": 1000.0}},
+        # Ядро CARLsim6 feat/ca3net с JK_CA3_SNN (snn_gpu_module.cu kernel_findFiring): спайк засчитывается,
+        # только если с прошлого засчитанного прошло больше refractory_ms.
+        "spike_ref_check": True,
     }
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
     cells = sum(g["cells"] for g in groups.values())

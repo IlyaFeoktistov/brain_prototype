@@ -848,5 +848,15 @@
    "tau_x_ms": 318.510891,
    "tau_d_ms": 7.55
   }
- ]
+ ],
+ "stdp": {
+  "CA3_Pyramidal->CA3_Pyramidal": {
+   "a_plus": 0.0529829545454545,
+   "tau_plus_ms": 20.0,
+   "a_minus": 0.0529829545454545,
+   "tau_minus_ms": 20.0,
+   "update_ms": 1000.0
+  }
+ },
+ "spike_ref_check": true
 }

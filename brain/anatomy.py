@@ -227,9 +227,9 @@ def areas(cfg) -> list[AreaSpec]:
         # был двустабилен (молчал или горел 17 Гц, CHAT_PLAN шаг 3); без
         # специфичности типов сеть CA3 неустойчива (Kopsick et al. 2023).
         # Пирамидных — HIPPOCAMPUS_CELLS, тормозных — по долям авторов.
-        # Коллатерали PC → PC — внутри сети, пока без STDP [долг: STDP авторов
-        # (setESTDP) — шаг 5; у человека окно Testa-Silva et al. 2010,
-        # https://doi.org/10.3389/fnsyn.2010.00012].
+        # Коллатерали PC → PC — внутри сети, STDP авторов (setESTDP, симметричное,
+        # вес раз в 1000 мс; учится при пластичности мозга) [долг: окно у
+        # человека — Testa-Silva et al. 2010, https://doi.org/10.3389/fnsyn.2010.00012].
         AreaSpec("ca3", "CA3 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca3"], circuit=CA3_CIRCUIT,
                  local_inhibitory=_circuit_inhibitory(CA3_CIRCUIT)),
         _nucleus("ca1", "CA1 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca1"]),

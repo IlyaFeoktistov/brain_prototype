@@ -30,6 +30,17 @@ def main(o: dict) -> None:
     npc = c.npc
     ec, dg = b.areas["entorhinal"].E.slice, b.areas["dentate"].E.slice
     print(f"мозг из кэша: {time.time() - t0:.0f} с; STDP CA3: {c.stdp is not None}", flush=True)
+    if o.get("clamp", "0") == "3":
+        # Без torch.compile (шаг как есть, граф CUDA остаётся) — сверка собранного шага.
+        b.cfg.compile_step = False
+        b.recompile()
+    if o.get("clamp", "0") == "2":
+        b.recompile()
+    if o.get("clamp", "0") == "1":
+        # Контроль стенда ca3_ec_pattern: зажим включён, но пуст.
+        b.clamp_on = True
+        b.clamp_p = torch.zeros(b.n_slots, device=b.device)
+        b.recompile()
 
     per_bin = round(BIN_MS / b.cfg.dt_ms)
     trace = {"pc": [], "in": [], "ec": [], "dg": []}

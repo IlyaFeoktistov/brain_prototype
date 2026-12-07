@@ -24,6 +24,7 @@ import torch
 from bg_pfc_learn import setup
 
 REST_MS, NUM_PAT, BIN = 210.0, 3, 5.0
+DG_REST_HZ = 0.26  # гранулярные в покое этого мозга (tools/ca3_brain_rest.py)
 PAT_MS = 20.0
 
 
@@ -44,6 +45,7 @@ def main(o: dict) -> None:
     PAT_MS = float(o.get("pat", PAT_MS))
     win = (0.0, PAT_MS + 10.0)
     quiet_dg_in = o.get("quiet_dg_in", "0") == "1"
+    dg_rest = o.get("dg_rest", "0") == "1"
     ec = b.areas["entorhinal"].E
     ca3 = b.areas["ca3"]
     c = b.circuits["ca3"]
@@ -76,17 +78,24 @@ def main(o: dict) -> None:
         dg_in = dgc.ec_cells[free.index_select(0, dgc.ec_cells)]
         ec_hz = [0.0, 0.0, 0.0]
         b.clamp_mask.zero_()
+        if dg_rest:
+            b.clamp_mask[dg_main] = True
+            b.clamp_p[dg_main] = DG_REST_HZ * dt / 1000.0
         if cells is not None:
             b.clamp_mask[cells.to(b.device)] = True
             # В тот же тензор: граф CUDA читает адрес, записанный при захвате.
             b.clamp_p.copy_(torch.where(b.clamp_mask, p_step, 0.0))
+            if dg_rest:
+                # Гранулярные DG — пуассон частоты покоя (вход CA3 от DG как в покое).
+                b.clamp_mask[dg_main] = True
+                b.clamp_p[dg_main] = DG_REST_HZ * dt / 1000.0
             if quiet_dg_in:
                 # Контроль Chavlis: входные клетки DG вне образа молчат (зажим с p = 0).
                 b.clamp_mask[dgc.ec_cells] = True
         t = 0.0
         while t < PAT_MS + REST_MS:
             if t >= PAT_MS:
-                b.clamp_mask.zero_()
+                b.clamp_mask[ec.start:ec.stop] = False
             r = b.observe(BIN)
             if window[0] <= t < window[1]:
                 out_pc += r[pc] * BIN / 1000.0

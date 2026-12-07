@@ -4421,6 +4421,10 @@ class SpikingBrain:
         # перестройки: иначе обе живут разом, +1.9 ГБ видеопамяти сверх мозга.
         self.out_all = self.out_plastic = self.in_plastic = None
         self._graphs = {}
+        # И собранный шаг: torch.compile до загрузки (развитие при создании) держал прежние таблицы — после
+        # загрузки кэша мозг считал по ним (2026-12-07: CA3 «спокойна» так, а шаг без compile и пересобранный
+        # дают залпы; сверка — tools/ca3_brain_rest.py clamp=3).
+        self._compiled = None
 
         if self.device.type == "cuda":
             torch.cuda.empty_cache()

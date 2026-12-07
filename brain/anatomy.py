@@ -632,8 +632,11 @@ def pathways(cfg) -> list[PathwaySpec]:
         # Выключено: так CA3 отвечает на слово, но и в покое судороги (11 за 20 с, PC 5.5 Гц) — у нас одна
         # гранулярная бьёт ~230 пирамидных (46 × 10 000 / 2000) против ~15 у крысы: ветвление ×15 при малой DG
         # (CHAT_PLAN шаг 5 (в), цикл 5).
-        _path("dentate", "ca3", 46, 1.0, k_data_inhibitory=4100, psp_inhibitory_mv=0.3,
-              circuit_synapses=False, circuit_tau_ms=6.0),
+        # Сходимость при малой DG — по ветвлению: у крысы гранулярная — ~15 PC CA3 (Amaral, Ishizuka & Claiborne
+        # 1990 [сверить]); 15 × 2000 / 10 000 = 3 входа на PC (у крысы 46 из ~1 млн гранулярных; в событии активен
+        # ~1 вход на PC — 46 × ~2%; у нас 3 × ~15% активных на слово ≈ 0.45). Сила синапса — по данным (1 мВ).
+        _path("dentate", "ca3", 3, 1.0, k_data_inhibitory=4100, psp_inhibitory_mv=0.3,
+              circuit_synapses=True, circuit_tau_ms=6.0),
         _path("entorhinal", "ca3", 200, 0.1, k_data=3600, plastic=True, modulator="acetylcholine",
               k_data_inhibitory=3300, psp_inhibitory_mv=0.1),
         _path("ca3", "ca1", 200, 0.13, k_data=20000, plastic=True, modulator="acetylcholine", ach_suppressed=True,

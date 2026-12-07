@@ -72,6 +72,8 @@ def main(o: dict) -> None:
     E = SimpleNamespace(start=0, size=n_e, stop=n_e)
     I = SimpleNamespace(start=n_e, size=n_i, stop=n_e + n_i)
     t0 = time.time()
+    if o.get("norm"):
+        net["stdp"]["CA3_Pyramidal->CA3_Pyramidal"]["normalize"] = o["norm"]
     c = Stand(net, SimpleNamespace(E=E, I=I), dt, dev, gen, compact=dev.type == "cuda", capacity=0.02)
     c.learning = True
     npc = c.npc

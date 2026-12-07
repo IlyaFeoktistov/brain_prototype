@@ -118,7 +118,11 @@ def main(project: str) -> None:
         # умолчанию); контроль авторов воспроизведён эталоном (tools/ca3_formation.py, CHAT_PLAN шаг 5).
         "stdp": {"CA3_Pyramidal->CA3_Pyramidal": {"a_plus": 0.0529829545454545, "tau_plus_ms": 20.0,
                                                   "a_minus": 0.0529829545454545, "tau_minus_ms": 20.0,
-                                                  "update_ms": 1000.0}},
+                                                  "update_ms": 1000.0,
+                                                  # в мозге — нормировка входов клетки (brain/circuit.py
+                                                  # _init_stdp): без неё залпы разгоняют веса; контроль
+                                                  # авторов с ней 34/77/81% (без — 52/84/85).
+                                                  "normalize": "cell"}},
         # Ядро CARLsim6 feat/ca3net с JK_CA3_SNN (snn_gpu_module.cu kernel_findFiring): спайк засчитывается,
         # только если с прошлого засчитанного прошло больше refractory_ms.
         "spike_ref_check": True,

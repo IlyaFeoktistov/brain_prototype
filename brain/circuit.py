@@ -365,6 +365,12 @@ class TypedCircuit:
         self.a_plus, self.inv_tp = float(st["a_plus"]), 1.0 / float(st["tau_plus_ms"])
         self.a_minus, self.inv_tm = float(st["a_minus"]), 1.0 / float(st["tau_minus_ms"])
         self.update_ms = float(st["update_ms"])
+        # Нормировка входов клетки после каждого обновления весов (поле normalize: "cell"; нет — как у авторов на
+        # учёбе, без нормировки). У авторов вес / среднее · 0.625 — один раз перед вызовом (modifyMat.ipynb); в
+        # живом мозге «перед вызовом» нет: сохранение суммарного веса входов клетки — гетеросинаптический баланс
+        # (Royer & Paré 2003, https://doi.org/10.1038/nature01530, миндалина крысы). Множитель на клетку —
+        # относительные веса (записанный образ) те же, среднее входов PC → PC — начальное.
+        self.normalize = st.get("normalize")
         self.w0, self.wmax = float(links[li]["weight"]), float(links[li]["weight_max"])
         self.pp_g0, self.npc = g_off[li], npc
         total = self.synapses + self.dummies
@@ -414,6 +420,18 @@ class TypedCircuit:
             w = (self.wm * self.w0 + self.dw).clamp(0.0, self.wmax) / self.w0
             self.wm.copy_(torch.where(self.is_pp, w, self.wm))
             self.dw.zero_()
+            if self.normalize == "cell":
+                self._normalize_cells()
+
+    def _normalize_cells(self) -> None:
+        """Входящие PC → PC каждой PC — к среднему множителю 1 (вес авторов 0.625), потолок связи."""
+        rows = self.in_tab[: self.npc].long()
+        real = rows < self.synapses
+        w = self.wm.index_select(0, rows.reshape(-1)).view_as(rows)
+        mean = (w * real).sum(1, keepdim=True) / real.sum(1, keepdim=True).clamp(min=1)
+        w = (w / mean.clamp(min=1e-6)).clamp(max=self.wmax / self.w0)
+        flat, ok = rows.reshape(-1), real.reshape(-1)
+        self.wm.index_copy_(0, flat[ok], w.reshape(-1)[ok])
 
     @staticmethod
     def _p(link: dict, groups: dict, sizes: dict) -> float:

@@ -855,7 +855,8 @@
    "tau_plus_ms": 20.0,
    "a_minus": 0.0529829545454545,
    "tau_minus_ms": 20.0,
-   "update_ms": 1000.0
+   "update_ms": 1000.0,
+   "normalize": "cell"
   }
  },
  "spike_ref_check": true

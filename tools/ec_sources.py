@@ -1,0 +1,82 @@
+"""
+Шаг 5 (в), цикл 3: почему EC отвечает на любое слово одинаково — какой вход EC растёт при слове. Вход клетки EC по
+источникам (как ca3_margin.rest_by_source, но по измеренным частотам): построенные синапсы — Σ w·r_pre·τm, среднее
+поле — coeff·частота популяции-источника. Слово (word_port: ON_MS звучит, окно 0–READ_MS) против тишины.
+
+По источнику: средняя прибавка входа клеток EC (мВ), её разброс по клеткам и корреляция прибавок между словами
+(1 — каждое слово поднимает те же клетки, неизбирательно).
+
+    PYTHONPATH=tools:. .venv/bin/python tools/ec_sources.py cache=runs/chat5_s1.pt [words=4] [reps=3]
+"""
+
+from __future__ import annotations
+
+import sys
+
+import torch
+
+import word_port
+from bg_pfc_learn import setup
+
+
+def by_source(b, area, r: torch.Tensor) -> dict[str, torch.Tensor]:
+    cells = area.cells
+    tau = b.tau_m
+    out: dict[str, torch.Tensor] = {}
+
+    def add(name, sl, value):
+        out.setdefault(name, torch.zeros(b.n_slots, device=b.device))[sl] += value
+
+    def owner(i):
+        return next(a for a in b.areas.values() if a.cells.start <= i < a.cells.stop).name
+
+    for p in b.projections:
+        if p.source != "net" or p.post.start < cells.start or p.post.stop > cells.stop or not hasattr(p, "pre"):
+            continue
+        try:
+            first = int(p.pre.flatten()[0])
+        except (TypeError, AttributeError):
+            continue
+        pre = p.pre.long().clamp(max=len(r) - 1)
+        add(owner(first), p.post.slice, (p.weight.float() * r[pre]).sum(1) / 1000.0 * tau[p.post.slice])
+    for post, pre, coeff, _rate, _, _ in b.mean_field:
+        if cells.start <= post.start < cells.stop:
+            add(owner(pre.start) + " (поле)", post.slice,
+                torch.full((post.size,), coeff * float(r[pre.start:pre.stop].mean()) / 1000.0, device=b.device))
+    return {k: v[cells] for k, v in out.items()}
+
+
+def main(o: dict) -> None:
+    b, _, port = setup(o)
+    ec = b.areas["entorhinal"]
+    on, read, off = word_port.ON_MS, word_port.READ_MS, word_port.OFF_MS
+    nw, reps = int(o.get("words", 4)), int(o.get("reps", 3))
+    silent = []
+    words = {w: [] for w in range(nw)}
+    for _ in range(reps):
+        for w in range(nw):
+            r = b.observe(on, port.hear(w, on)) * on
+            r += b.observe(read - on, port.hear(None, read - on)) * (read - on)
+            words[w].append(r / read)
+            b.observe(off - 2 * read + on, port.hear(None, off - 2 * read + on))
+            silent.append(b.observe(read - on, port.hear(None, read - on)))
+    r0 = torch.stack(silent).mean(0)
+    base = by_source(b, ec, r0)
+    dw = {w: {k: v - base[k] for k, v in by_source(b, ec, torch.stack(words[w]).mean(0)).items()} for w in range(nw)}
+    e0 = float(r0[ec.E.slice].mean())
+    print(f"EC E: тишина {e0:.2f} Гц, слово {[round(float(torch.stack(words[w]).mean(0)[ec.E.slice].mean()), 2) for w in range(nw)]}")
+    E = slice(0, ec.E.size)
+    for k in base:
+        d = torch.stack([dw[w][k][E] for w in range(nw)])
+        cs = []
+        for i in range(nw):
+            for j in range(i + 1, nw):
+                a, c = d[i] - d[i].mean(), d[j] - d[j].mean()
+                den = float(a.norm() * c.norm())
+                cs.append(float((a * c).sum()) / den if den > 0 else float("nan"))
+        print(f"  {k:24s} в тишине {float(base[k][E].mean()):7.2f} мВ; прибавка на слово {float(d.mean()):+6.2f} мВ "
+              f"(разброс по клеткам {float(d.std(1).mean()):.2f}); корр. прибавок между словами {sum(cs) / len(cs):.2f}")
+
+
+if __name__ == "__main__":
+    main(dict(kv.split("=", 1) for kv in sys.argv[1:]))

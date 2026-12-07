@@ -35,6 +35,8 @@ def run(b, port, o: dict) -> None:
         a = b.areas[n]
         sel[n] = a.layers["L23"]["E"].slice if a.layers is not None else a.E.slice
     sel["ca3"] = slice(b.areas["ca3"].E.start, b.areas["ca3"].E.start + c.npc)
+    # Выход ассоциативной вниз (в EC и ядра) — L5 E (Area.output).
+    sel["association L5"] = b.areas["association"].output.slice
     nw, reps = int(o.get("words", 6)), int(o.get("reps", 5))
     on, read, off = word_port.ON_MS, word_port.READ_MS, word_port.OFF_MS
     # Покой клеток — средняя частота в тишине.

@@ -1177,7 +1177,12 @@ class SpikingBrain:
             # Кортикоталамический путь — из L6 (Sherman & Guillery).
             return src.layers["L6"]["E"], dst.E, dst.I, False
 
-        if src.layers is not None and (direction == "fb" or dst.layers is None and dst.SOM is None):
+        if direction == "ff_l3" and src.layers is not None:
+            # Прямой путь коры к зоне без слоёв из слоя III (L2/3 E): кора → EC у макаки — по типу прямой
+            # проекции, клетки начала преимущественно в слое III (Suzuki & Amaral 1994,
+            # https://doi.org/10.1523/JNEUROSCI.14-03-01856.1994).
+            pre = src.layers["L23"]["E"]
+        elif src.layers is not None and (direction == "fb" or dst.layers is None and dst.SOM is None):
             # Обратные пути и выход к ядрам — из L5.
             pre = src.layers["L5"]["E"]
 

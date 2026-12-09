@@ -196,6 +196,9 @@ class PathwaySpec:
     circuit_synapses: bool = False
     # Спад проводимости синапса в сети (мс), если circuit_synapses.
     circuit_tau_ms: float = 0.0
+    # Ветка на тормозные — тоже синапсами сети (TypedCircuit.add_spike_input_inhibitory): файл данных по типам
+    # (data/anatomy/…, Tsodyks–Markram по типу клетки, контактов на источник); тогда k_data_inhibitory не задаётся.
+    circuit_inhibitory: str = ""
 
 
 @dataclass

@@ -15,6 +15,7 @@ CA3 мозга отдельно (brain/circuit.py, фон авторов — и�
 
 from __future__ import annotations
 
+import math
 import sys
 import time
 from types import SimpleNamespace
@@ -52,6 +53,9 @@ def main(o: dict) -> None:
                              capacity=0.02)
     psp = float(o.get("psp", path.psp_mv))
     c.add_spike_input(torch.arange(n_gc, device=dev), path.k, psp, path.circuit_tau_ms, fac, rest_hz)
+    if int(o.get("inh", 0)):
+        data = circuit.load("hippocampus/mf_interneurons.json")
+        c.add_spike_input_inhibitory(data["types"], data["contacts_per_granule"], rest_hz)
     npc = c.npc
     # Цели гранулярной: PC, у которых она среди k входов.
     idx = c.in_idx
@@ -86,6 +90,9 @@ def main(o: dict) -> None:
     print(f"покой: PC {pc_hz:.2f} Гц, P(спайк в {WIN_MS:.0f} мс) {p_base:.4f}; {time.time() - t_start:.0f} с",
           flush=True)
 
+    if int(o.get("ei", 0)):
+        ei_check(c, run, n_gc, gen, dev, dt, npc, o)
+        return
     tests = torch.randperm(n_gc, generator=torch.Generator().manual_seed(seed))[:n_trains].tolist()
     gap = int(round(GAP_MS / dt))
     for f in freqs:
@@ -113,6 +120,79 @@ def main(o: dict) -> None:
               f"; ответили {len(lat)} ({len(lat) / max(n_pairs, 1):.0%}); {time.time() - t_start:.0f} с", flush=True)
     print("данные: Henze 2002 (in vivo, 100 Гц) ~0 на 1-м → >0.8 на 4–5-м, 20–100 Гц — максимум к ~4-му; "
           "Vyleta 2016 (срез) 1-й 0.12, 3-й при 50 Гц 0.82", flush=True)
+
+
+def prince_ratios(n: int, isi_s: float) -> tuple[list[float], list[float]]:
+    """N-й импульс к первому у моделей Prince 2021 (fig3.ipynb, контроль): EPSC ∝ p², IPSC ∝ p·q (iMF)."""
+    p0e, te, ae = 0.3, 3.3, 0.15
+    p0i, tpi, tqi, tai, a0, b = 0.05, 1.4, 0.8, 8.0, 0.08, 0.11
+    pe, e = p0e, []
+    pi, q, a, i = p0i, 1.0, a0, []
+    for _ in range(n):
+        e.append(pe ** 2)
+        i.append(pi * q)
+        pe += ae * (1 - pe)
+        q -= pi * q
+        pi += a * (1 - pi)
+        a += b * (1 - a)
+        pe = p0e + (pe - p0e) * math.exp(-isi_s / te)
+        pi = p0i + (pi - p0i) * math.exp(-isi_s / tpi)
+        q = 1 - (1 - q) * math.exp(-isi_s / tqi)
+        a = a0 + (a - a0) * math.exp(-isi_s / tai)
+    return [x / e[0] for x in e], [x / i[0] for x in i]
+
+
+def ei_check(c, run, n_gc, gen, dev, dt, npc, o) -> None:
+    """
+    Пачка 20 Гц × 10 у доли гранулярных вместе (как стимуляция волокон в срезе у Prince 2021, рис. 3); у PC с ≥ 1
+    стимулированным входом — пик проводимости возбуждения от мшистых (in_gmf) и торможения сети (g_i) в 0–25 мс
+    после импульса, отношения n-го к первому — против моделей авторов (EPSC p², IPSC iMF).
+    """
+
+    share = float(o.get("share", 0.05))
+    n_pulse, isi_ms = 10, 50.0
+    trials = int(o.get("ei_trials", 3))
+    # Свои гранулярные в каждой пробе — каждая пачка из покоя (у Prince пачки раз в 20 с, облегчение τ 3.3 с).
+    order = torch.randperm(n_gc, generator=torch.Generator().manual_seed(7)).to(dev)
+    m = int(share * n_gc)
+    isi = int(round(isi_ms / dt))
+    exc = c.g_exc[: c.n_g]
+    cells = c.g_cell[: c.n_g]
+    E = torch.zeros(n_pulse)
+    I = torch.zeros(n_pulse)
+    def g_inh():
+        return torch.zeros(c.n, device=dev).index_add_(0, cells, torch.where(exc, 0.0, c.G[: c.n_g]))[targets]
+
+    for t in range(trials):
+        stim = order[t * m:(t + 1) * m]
+        targets = torch.isin(c.in_idx, stim).any(1).nonzero().squeeze(1)
+        forced = {isi * j: stim for j in range(n_pulse)}
+        # Фон торможения до пачки (среднее за 100 мс) — пик считается над ним.
+        base = torch.zeros(len(targets), device=dev)
+        for _ in range(int(100 / dt)):
+            run(dt)
+            base += g_inh() / int(100 / dt)
+        for s in range(isi * n_pulse):
+            run(dt, {0: stim} if s in forced else None, 0)
+            j, r = divmod(s, isi)
+            if r < int(25 / dt):
+                ge = c.in_gmf[targets]
+                gi = g_inh() - base
+                if r == 0:
+                    pe, pi = torch.zeros(len(targets), device=dev), torch.zeros(len(targets), device=dev)
+                pe, pi = torch.maximum(pe, ge), torch.maximum(pi, gi)
+                if r == int(25 / dt) - 1:
+                    E[j] += float(pe.mean()) / trials
+                    I[j] += float(pi.mean()) / trials
+        run(float(o.get("ei_gap", 1000)))
+    er, ir = prince_ratios(n_pulse, isi_ms / 1000.0)
+    print(f"пачка 20 Гц × {n_pulse}, гранулярных {m} ({share:.0%}) — свои в каждой пробе, PC-целей ~{len(targets)}, проб {trials}", flush=True)
+    print(f"  пик g_e мшистых, нС: " + " ".join(f"{float(x):.2f}" for x in E), flush=True)
+    print(f"  пик g_i сети, нС:    " + " ".join(f"{float(x):.2f}" for x in I), flush=True)
+    print(f"  E n/1 у нас:   " + " ".join(f"{float(x / E[0]):.2f}" for x in E), flush=True)
+    print(f"  E n/1 Prince:  " + " ".join(f"{x:.2f}" for x in er), flush=True)
+    print(f"  I n/1 у нас:   " + " ".join(f"{float(x / max(I[0], 1e-9)):.2f}" for x in I), flush=True)
+    print(f"  I n/1 Prince:  " + " ".join(f"{x:.2f}" for x in ir), flush=True)
 
 
 if __name__ == "__main__":

@@ -3052,6 +3052,12 @@ class SpikingBrain:
                     fac = next((f[2:] for f in self.cfg.nucleus_fac if f[0] == path.src and f[1] in (path.dst, post.name)), None)
                     c.add_spike_input(torch.arange(pre.start, pre.start + pre.size, device=self.device), path.k,
                                       path.psp_mv, path.circuit_tau_ms, fac, anatomy.RATES_HZ.get(path.src, 1.0))
+                    if path.circuit_inhibitory:
+                        if path.k_data_inhibitory > 0:
+                            raise ValueError(f"путь {path.src} -> {path.dst}: ветка на тормозные и путём мозга, и сетью")
+                        data = circuit.load(path.circuit_inhibitory)
+                        c.add_spike_input_inhibitory(data["types"], data["contacts_per_granule"],
+                                                     anatomy.RATES_HZ.get(path.src, 1.0))
             cells = area.cells
             self.noise_gain[cells] = 0.0
             self.adapt_b[cells] = 0.0

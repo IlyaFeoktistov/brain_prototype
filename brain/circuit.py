@@ -333,6 +333,7 @@ class TypedCircuit:
         self.max_fired = min(n, 4096)
         self.stdp = None
         self.in_state = False
+        self.inh_state = False
         self.learning = False
         self.follow_brain = False
         if net.get("stdp"):
@@ -435,11 +436,93 @@ class TypedCircuit:
               f"ток покоя {self.in_rest_pa:.1f} пА вычитается", flush=True)
         self._reset_spike_input()
 
+    def add_spike_input_inhibitory(self, spec: dict, contacts_per_pre: float, rest_hz: float) -> None:
+        """
+        Те же клетки-источники (add_spike_input — раньше) синапсами сети на тормозные типы (мшистые волокна → тормозные
+        CA3, data/anatomy/hippocampus/mf_interneurons.json): у источника ~contacts_per_pre тормозных клеток (по одному
+        синапсу) — у клетки k = contacts_per_pre × источников / тормозных случайных источников. Синапс — Tsodyks–
+        Markram по типу клетки, как связи сети (CARLsim: u = u⁻(1 − dt/τ_u), x → 1 с τ_x, на спайк u⁺ = u + U(1 − u⁻),
+        x⁺ = x − u⁺x, Δg = g·u⁺x⁻/U); состояние на пару (тип, источник); спад g — τ_d типа; AMPA, задержка как у
+        add_spike_input. Средний ток покоя пути (пуассон rest_hz, стационар Tsodyks–Markram прогоном) вычитается:
+        фон авторов уже несёт вход DG в покое.
+        """
+
+        if not self.in_state:
+            raise ValueError("add_spike_input_inhibitory: сначала add_spike_input (общие источники и задержка)")
+        dev, n_pre = self.device, len(self.in_pre_cells)
+        npc = self.size[self.names[0]]
+        n_inh = self.n - npc
+        k = max(1, min(n_pre, round(contacts_per_pre * n_pre / n_inh)))
+        g = torch.Generator(device=dev).manual_seed(int(n_pre) * 104729 + k)
+        cells, typ, U, iu, ix, scale, dec = [], [], [], [], [], [], []
+        types = [t for t in self.names[1:] if t in spec]
+        for ti, t in enumerate(types):
+            first = int((self.type_of == self.names.index(t)).nonzero()[0])
+            m = self.size[t]
+            p = spec[t]
+            cells.append(torch.arange(first, first + m, device=dev))
+            typ.append(torch.full((m,), ti, dtype=torch.long, device=dev))
+            U.append(p["U"]); iu.append(self.dt / p["tau_u_ms"]); ix.append(self.dt / p["tau_x_ms"])
+            scale.append(p["g"] / p["U"]); dec.append(torch.full((m,), 1.0 - self.dt / p["tau_d_ms"], device=dev))
+        self.inh_cells = torch.cat(cells)
+        self.inh_type = torch.cat(typ)
+        self.inh_decay = torch.cat(dec)
+        self.inh_U = torch.tensor(U, device=dev)[:, None]
+        self.inh_iu = torch.tensor(iu, device=dev)[:, None]
+        self.inh_ix = torch.tensor(ix, device=dev)[:, None]
+        self.inh_scale = torch.tensor(scale, device=dev)[:, None]
+        self.inh_idx = torch.argsort(torch.rand(len(self.inh_cells), n_pre, generator=g, device=dev), dim=1)[:, :k].contiguous()
+        # Ток покоя: средний Δg на спайк при пуассоне rest_hz (прогон 200 с на CPU, float64) × частота × τ_d × (0 − vr).
+        rest = []
+        gen = torch.Generator().manual_seed(1)
+        for ti, t in enumerate(types):
+            p = spec[t]
+            u, x, tot, n_sp = 0.0, 1.0, 0.0, 0
+            steps = int(200_000 / self.dt)
+            fire = (torch.rand(steps, generator=gen, dtype=torch.float64) < rest_hz * self.dt / 1000.0).nonzero().squeeze(1)
+            last = 0
+            for s in fire.tolist():
+                gap = s - last
+                u_dec = u * (1.0 - self.dt / p["tau_u_ms"]) ** gap
+                x = 1.0 - (1.0 - x) * (1.0 - self.dt / p["tau_x_ms"]) ** gap
+                u_new = u_dec + p["U"] * (1.0 - u)   # как в step: прибавка по u до спада (CARLsim)
+                tot += u_new * x * p["g"] / p["U"]
+                x -= u_new * x
+                u, last, n_sp = u_new, s, n_sp + 1
+            mean_dg = tot / max(n_sp, 1)
+            rest.append(k * rest_hz / 1000.0 * mean_dg * p["tau_d_ms"])
+        g_rest = torch.tensor(rest, device=dev)[self.inh_type]
+        self.inh_rest_pa = g_rest * (0.0 - self.vr[self.inh_cells])
+        self.inh_state = True
+        print(f"сеть зоны: вход на тормозные синапсами — {k} на клетку ({len(self.inh_cells)} клеток, "
+              f"{contacts_per_pre} контактов на источник), ток покоя {float(self.inh_rest_pa.mean()):.1f} пА вычитается",
+              flush=True)
+        self._reset_spike_input()
+
+    def _inh_input_step(self, arrived: torch.Tensor) -> torch.Tensor:
+        """Проводимость входа на тормозные за шаг (нС) по Tsodyks–Markram типа; arrived — пришедшие спайки источников."""
+        u = self.inh_su * (1.0 - self.inh_iu)
+        x = self.inh_sx + (1.0 - self.inh_sx) * self.inh_ix
+        a = arrived[None, :]
+        u_new = torch.where(a, u + self.inh_U * (1.0 - self.inh_su), u)
+        eff = torch.where(a, u_new * self.inh_sx * self.inh_scale, 0.0)
+        self.inh_sx.copy_(torch.where(a, x - u_new * self.inh_sx, x))
+        self.inh_su.copy_(u_new)
+        per_cell = eff[self.inh_type[:, None], self.inh_idx].sum(1)
+        self.inh_g.mul_(self.inh_decay).add_(per_cell)
+        return self.inh_g
+
     def _reset_spike_input(self) -> None:
         dev, npc = self.device, self.size[self.names[0]]
         self.in_gmf = torch.zeros(npc, device=dev)
         self.in_p = torch.full((len(self.in_pre_cells),), self.in_fac[0], device=dev)
         self.in_queue = torch.zeros(max(1, self.delay_steps - 1), len(self.in_pre_cells), dtype=torch.bool, device=dev)
+        self.in_arrived = torch.zeros(len(self.in_pre_cells), dtype=torch.bool, device=dev)
+        if getattr(self, "inh_state", False):
+            nt = self.inh_U.shape[0]
+            self.inh_su = torch.zeros(nt, len(self.in_pre_cells), device=dev)
+            self.inh_sx = torch.ones(nt, len(self.in_pre_cells), device=dev)
+            self.inh_g = torch.zeros(len(self.inh_cells), device=dev)
 
     def _unit_conductance(self, psp_mv: float, tau_ms: float) -> float:
         """Δg, при которой ВПСП главной клетки модели из покоя = psp_mv (бисекция, float64)."""
@@ -478,6 +561,7 @@ class TypedCircuit:
             self.in_queue.index_copy_(0, slot, spk[None])
         else:
             arrived = spk
+        self.in_arrived = arrived
         p0, a, decay, expo = self.in_fac
         p = p0 + (self.in_p - p0) * decay
         mult = (p / p0) ** expo if expo else torch.ones_like(p)
@@ -565,10 +649,12 @@ class TypedCircuit:
     STATE = ("v", "u", "ref", "su", "sx", "G", "queue", "ext", "tick", "type_rate", "last_spike")
     STDP_STATE = ("wm", "dw", "last_post", "last_arr")
     INPUT_STATE = ("in_gmf", "in_p", "in_queue")
+    INH_INPUT_STATE = ("inh_su", "inh_sx", "inh_g")
 
     def _state_keys(self) -> tuple:
         return (self.STATE + (self.STDP_STATE if self.stdp is not None else ())
-                + (self.INPUT_STATE if self.in_state else ()))
+                + (self.INPUT_STATE if self.in_state else ())
+                + (self.INH_INPUT_STATE if self.inh_state else ()))
 
     def state_dict(self) -> dict:
         return {k: getattr(self, k).clone() for k in self._state_keys()}
@@ -789,6 +875,9 @@ class TypedCircuit:
         if self.in_state:
             # Вход синапсами сети (мшистые волокна → пирамидные): проводимость AMPA главным клеткам.
             g_e = torch.cat([g_e[: self.npc_in] + self._spike_input_step(brain_spikes), g_e[self.npc_in:]])
+            if self.inh_state:
+                # Те же источники на тормозные (мшистые волокна → тормозные CA3, Tsodyks–Markram по типу).
+                g_e = g_e.index_add(0, self.inh_cells, self._inh_input_step(self.in_arrived))
 
         # 4. Фон: lognormal × U(0, 1), потолок; новый каждую 1 мс.
         if self.has_background:
@@ -798,6 +887,8 @@ class TypedCircuit:
         drive = self.ext + (ext_mv - self.rest_mv) * self.gain
         if self.in_state:
             drive = torch.cat([drive[: self.npc_in] - self.in_rest_pa, drive[self.npc_in:]])
+            if self.inh_state:
+                drive = drive.index_add(0, self.inh_cells, -self.inh_rest_pa)
 
         # 5. Мембрана: подшаги RK4; рефрактерность — с прошлого шага.
         h = self.dt / self.substeps

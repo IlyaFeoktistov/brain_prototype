@@ -1,0 +1,66 @@
+{
+ "source": "Hippocampome.org, нормированные параметры синапсов (Moradi et al. 2022, https://doi.org/10.1038/s42003-022-03329-5; таблица means_Vss=-60_P0_ISI50_T32_Th350_Male_P56_Rat_Cli=4_gluconatei=0, hippocampome.org/php/synaptome_modeling.php): пре — DG Granule (+)2201p; модель Tsodyks–Markram, как у связей сети Kopsick (g нС, τ_d спад, τ_x восстановление, τ_u облегчение, U)",
+ "conditions": "крыса, самец, P56, 32 °C, фиксация тока у −60 мВ",
+ "scale_note": "внутренние связи Kopsick 2024 в среднем 0.42 этой таблицы по g (разброс 0.18–0.81; их версия Hippocampome не совпала ни с одним из 32 наборов условий) — берём таблицу как есть [расхождение]",
+ "targets_note": "все 7 тормозных типов Kopsick имеют дендриты в stratum lucidum (коды слоёв Hippocampome, 3-я цифра 2/3) — мишени мшистых волокон; доли по типам — по числу клеток [приближение: данных по типам нет]",
+ "contacts_per_granule": 130,
+ "contacts_note": "Acsády et al. 1998 (https://doi.org/10.1523/JNEUROSCI.18-09-03386.1998, крыса in vivo): крупных мшистых окончаний 11–15 на PC CA3, филоподий и мелких окончаний на тормозные — в 10 раз больше, по одному синапсу на клетку → ~130 тормозных клеток CA3 на гранулярную",
+ "types": {
+  "CA3_QuadD_LM": {
+   "hippocampome": "CA3 QuadD-LM (-)12222",
+   "g": 2.9639,
+   "tau_d_ms": 6.6,
+   "tau_x_ms": 769.91,
+   "tau_u_ms": 39.853,
+   "U": 0.1121
+  },
+  "CA3_Axo_Axonic": {
+   "hippocampome": "CA3 Axo-Axonic (-)22232",
+   "g": 3.0286,
+   "tau_d_ms": 6.305,
+   "tau_x_ms": 968.19,
+   "tau_u_ms": 32.25,
+   "U": 0.1254
+  },
+  "CA3_Basket": {
+   "hippocampome": "CA3 Basket (-)22232",
+   "g": 2.9738,
+   "tau_d_ms": 6.288,
+   "tau_x_ms": 897.8,
+   "tau_u_ms": 29.669,
+   "U": 0.1112
+  },
+  "CA3_BC_CCK": {
+   "hippocampome": "CA3 Basket CCK+ (-)22232",
+   "g": 3.3595,
+   "tau_d_ms": 5.896,
+   "tau_x_ms": 1061.97,
+   "tau_u_ms": 31.879,
+   "U": 0.1684
+  },
+  "CA3_Bistratified": {
+   "hippocampome": "CA3 Bistratified (-)03333",
+   "g": 3.0427,
+   "tau_d_ms": 6.427,
+   "tau_x_ms": 829.46,
+   "tau_u_ms": 28.332,
+   "U": 0.0945
+  },
+  "CA3_Ivy": {
+   "hippocampome": "CA3 Ivy (-)03333",
+   "g": 3.3496,
+   "tau_d_ms": 6.508,
+   "tau_x_ms": 1335.24,
+   "tau_u_ms": 26.546,
+   "U": 0.2064
+  },
+  "CA3_MFA_ORDEN": {
+   "hippocampome": "CA3 Mossy Fiber-Associated ORDEN (-)02332p",
+   "g": 2.9899,
+   "tau_d_ms": 7.302,
+   "tau_x_ms": 637.28,
+   "tau_u_ms": 50.495,
+   "U": 0.1667
+  }
+ }
+}

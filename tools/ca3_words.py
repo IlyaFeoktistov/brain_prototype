@@ -62,9 +62,22 @@ def run(b, port, o: dict) -> None:
             mean_hz.append(float(R.mean()))
         sizes = [int(x.sum()) for x in rel]
         over = [int((rel[i] & rel[j]).sum()) for i in range(nw) for j in range(i + 1, nw)]
+        # Проверка на независимых предъявлениях: клетки слова — по первой половине предъявлений, их частота — на второй
+        # половине того же слова («свой») и чужих слов («чужой»); код слова есть, если «свой» заметно выше «чужого».
+        h = max(1, reps // 2)
+        own, other = [], []
+        for w in range(nw):
+            A = torch.stack([x[s] for x in resp[w][:h]])
+            pick = (A > 3 * base + 1.0).float().mean(0) >= 0.5
+            if int(pick.sum()) == 0:
+                continue
+            own.append(float(torch.stack([x[s][pick] for x in resp[w][h:]]).mean()))
+            other.append(float(torch.stack([x[s][pick] for v in range(nw) if v != w for x in resp[v][h:]]).mean()))
+        held = (f"; на отложенных: свой {sum(own) / len(own):.2f} Гц, чужой {sum(other) / len(other):.2f}"
+                if own else "; на отложенных: клеток нет")
         print(f"{n:12s} покой {float(base.mean()):.2f} Гц, в окне слова {sum(mean_hz) / nw:.2f}; надёжных на слово "
-              f"{sizes}; общих у пар слов: среднее {sum(over) / max(1, len(over)):.1f}, макс {max(over) if over else 0}",
-              flush=True)
+              f"{sizes}; общих у пар слов: среднее {sum(over) / max(1, len(over)):.1f}, макс {max(over) if over else 0}"
+              + held, flush=True)
 
 
 if __name__ == "__main__":

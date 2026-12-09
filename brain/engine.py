@@ -1796,6 +1796,7 @@ class SpikingBrain:
             dst = self.areas[path.dst]
             pre, post, inhibitory, top_down = self._laminar(path, src, dst)
             k = path.k
+            local_missing = None
             # Ветка на тормозные клетки получателя — только по данным (ниже).
             k_inhibitory, inhibitory_weight = 0, 0.0
 
@@ -1813,8 +1814,14 @@ class SpikingBrain:
                     root = math.sqrt(max(1.0, path.k_data / k))
                     rate = anatomy.RATES_HZ.get(path.src, 1.0) / 1000.0
                     tau = float(self.tau_m[post.start])
-                    self._missing(post, pre, path.k_data * rate * w * tau * (1.0 - 1.0 / root), rate,
-                                  ach=path.ach_suppressed)
+                    path_local = f"{path.src}->{path.dst}" in cfg.mf_local
+                    if path_local:
+                        # По месту (cfg.mf_local): построенные — вес по данным, недостающие — события клетки (после _connect).
+                        local_missing = (max(0.0, path.k_data - k), w)
+                        root = 1.0
+                    else:
+                        self._missing(post, pre, path.k_data * rate * w * tau * (1.0 - 1.0 / root), rate,
+                                      ach=path.ach_suppressed)
                     if f"{path.src}->{path.dst}" in cfg.mf_independent:
                         self.mf_events.append([post, pre, path.k_data * w * tau * (1.0 - 1.0 / root),
                                                path.k_data * (1.0 - 1.0 / root), w])
@@ -1874,6 +1881,8 @@ class SpikingBrain:
                 topographic=path.topographic, retinotopic=path.retinotopic, pre_index=index,
             )
 
+            if proj is not None and local_missing is not None:
+                self.tc_missing.append((post, proj.pre.long(), local_missing[0], local_missing[1]))
             if proj is not None:
                 proj.dendrite = top_down
                 proj.cap = path.cap

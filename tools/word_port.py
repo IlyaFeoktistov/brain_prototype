@@ -44,6 +44,8 @@ def build(opts: dict):
     cfg.words_psp_mv = float(opts.get("psp", cfg.words_psp_mv))
     cfg.words_k = int(opts.get("k", cfg.words_k))
     cfg.circuit_fp32 = bool(int(opts.get("fp32", 1)))     # быстрые сети зон (fp32=0 — точный float64)
+    if opts.get("mf_local"):
+        cfg.mf_local = tuple(opts["mf_local"].split(","))   # недостающие входы по месту (как в tools/hippo_rest_adapt.py)
     mind = Mind(cfg)
     mind.cfg.autosave = False
     return mind, mind.brain

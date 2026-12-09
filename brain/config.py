@@ -1084,7 +1084,8 @@ class BrainConfig:
     # стирало место: слово в ассоциативной — плитка L4 (свой 16 / чужой 0.7 Гц), а ~95% входа L4 → L2/3 шло полем от
     # средней частоты всего L4 — L2/3 2.2 / 1.3 (CHAT_PLAN шаг 5 (в), цикл 16). У клетки недостающие соседи — там же,
     # где построенные (σ ~100 мкм, Campagnola et al. 2022), van Albada, Helias & Diesmann 2015. Пути между зонами с
-    # k_data — по имени "src->dst" (например "association->entorhinal").
+    # k_data — по имени "src->dst" (например "association->entorhinal"). "*" — все связи колонок и все пути с k_data
+    # (гиппокамп с ним горит: CA3 38, CA1 203 Гц, DG 0 — цикл 20); "зона:*" — все связи колонки зоны.
     mf_local: tuple[str, ...] = ("association: L4.E->E", "association->entorhinal")
     # Секторы TRN с торможением внутри ядра (anatomy.pathways: 47 партнёров
     # по −0.74 мВ — сеть Iavarone et al. 2023, CHAT_PLAN шаг 3, циклы 41–42).

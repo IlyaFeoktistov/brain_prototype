@@ -1542,7 +1542,7 @@ class SpikingBrain:
                             continue
 
                         name = f"{spec.name}: {label(src_layer, src_kind)}->{label(dst_layer, dst_kind)}"
-                        local = name in cfg.mf_local
+                        local = name in cfg.mf_local or "*" in cfg.mf_local or f"{spec.name}:*" in cfg.mf_local
                         # По месту (cfg.mf_local): построенные — вес по данным, недостающие — события клетки ниже.
                         root = 1.0 if local else math.sqrt(max(1.0, k_data / k))
                         if not local:
@@ -1814,7 +1814,7 @@ class SpikingBrain:
                     root = math.sqrt(max(1.0, path.k_data / k))
                     rate = anatomy.RATES_HZ.get(path.src, 1.0) / 1000.0
                     tau = float(self.tau_m[post.start])
-                    path_local = f"{path.src}->{path.dst}" in cfg.mf_local
+                    path_local = f"{path.src}->{path.dst}" in cfg.mf_local or "*" in cfg.mf_local
                     if path_local:
                         # По месту (cfg.mf_local): построенные — вес по данным, недостающие — события клетки (после _connect).
                         local_missing = (max(0.0, path.k_data - k), w)

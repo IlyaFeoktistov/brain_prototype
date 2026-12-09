@@ -55,6 +55,10 @@ def main(o: dict) -> None:
             print(f"путь {src2} → {dst2}: построено {k2}", flush=True)
             return out
         anatomy.pathways = with_k
+    if o.get("mf_local"):
+        # mf_local=имя1,имя2 — связи колонки с недостающими входами по месту (cfg.mf_local).
+        cfg.mf_local = tuple(o["mf_local"].split(","))
+        print(f"по месту: {cfg.mf_local}", flush=True)
     mind = Mind(cfg)
     mind.cfg.autosave = False
     b = mind.brain

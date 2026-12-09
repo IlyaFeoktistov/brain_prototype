@@ -1541,9 +1541,12 @@ class SpikingBrain:
                             self._missing(post, pre, k_data * rate * weight_dc * tau, rate, slow=src_kind == "LAMP5")
                             continue
 
-                        root = math.sqrt(max(1.0, k_data / k))
-                        self._missing(post, pre, k_data * rate * weight_dc * tau * (1.0 - 1.0 / root), rate)
                         name = f"{spec.name}: {label(src_layer, src_kind)}->{label(dst_layer, dst_kind)}"
+                        local = name in cfg.mf_local
+                        # По месту (cfg.mf_local): построенные — вес по данным, недостающие — события клетки ниже.
+                        root = 1.0 if local else math.sqrt(max(1.0, k_data / k))
+                        if not local:
+                            self._missing(post, pre, k_data * rate * weight_dc * tau * (1.0 - 1.0 / root), rate)
 
                         pre_index = None
 
@@ -1579,7 +1582,7 @@ class SpikingBrain:
                             # Обучаемая связь зоны (AreaSpec.ee_plastic): веса по
                             # данным — врождённо от 0 до 2 средних PSP пары,
                             # потолок learned_cap_psp средних.
-                            w = weight * math.sqrt(max(1.0, k_data / k))
+                            w = weight * root
                             ee_weight = (0.0, 2.0 * w) if spec.ee_plastic else (w, w)
                             proj = self._connect(
                                 name, pre, post, k, ee_weight, plastic=spec.ee_plastic,
@@ -1587,9 +1590,13 @@ class SpikingBrain:
                             )
                             if proj is not None:
                                 proj.data_weight = True
+                                if local:
+                                    self.tc_missing.append((post, proj.pre.long(), max(0.0, k_data - k), weight))
                             continue
 
                         proj = self._connect(name, pre, post, k, (weight * root, weight * root), pre_index=pre_index)
+                        if proj is not None and local:
+                            self.tc_missing.append((post, proj.pre.long(), max(0.0, k_data - k), weight))
 
                         if proj is not None and spec.name in cfg.vogels_areas and (src_kind, dst_kind) == ("PV", "E"):
                             # Пластичность торможения PV → E (Vogels et al. 2011;
@@ -1677,6 +1684,9 @@ class SpikingBrain:
         self.projections: list[Projection] = []
         # Входы недостающих соседей — живое среднее поле (_missing).
         self.mean_field: list = []
+        # Недостающие входы своими событиями клетки по её построенным пре: таламус (cfg.tc_missing_independent) и
+        # связи колонки по месту (cfg.mf_local) — (популяция, пре [n, k], недостающих, вес).
+        self.tc_missing: list = []
 
         # Места в поле зрения (столбец, px) у клеток зрительных зон: V1 — из
         # карты сетчатки, следующие ступени — при проводке (_retinotopic_pre).
@@ -1756,7 +1766,7 @@ class SpikingBrain:
         # колонки): их вычитают из внешнего входа (_external_minus_modeled).
         self.modeled_inputs: dict[str, float] = {}
         # Недостающие таламические входы своими событиями (cfg.tc_missing_independent): (популяция, реле [n, k], недостающих, вес).
-        self.tc_missing: list = []
+        # Создан в начале _init_projections (туда же — связи колонки по месту, cfg.mf_local).
         # Недостающие входы путей независимыми событиями (cfg.mf_independent):
         # [получатель, источник, коэфф. поля мВ/кГц, эквивалентных входов, вес].
         self.mf_events: list = []

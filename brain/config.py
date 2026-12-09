@@ -1085,7 +1085,7 @@ class BrainConfig:
     # средней частоты всего L4 — L2/3 2.2 / 1.3 (CHAT_PLAN шаг 5 (в), цикл 16). У клетки недостающие соседи — там же,
     # где построенные (σ ~100 мкм, Campagnola et al. 2022), van Albada, Helias & Diesmann 2015. Пути между зонами с
     # k_data — по имени "src->dst" (например "association->entorhinal").
-    mf_local: tuple[str, ...] = ()
+    mf_local: tuple[str, ...] = ("association: L4.E->E", "association->entorhinal")
     # Секторы TRN с торможением внутри ядра (anatomy.pathways: 47 партнёров
     # по −0.74 мВ — сеть Iavarone et al. 2023, CHAT_PLAN шаг 3, циклы 41–42).
     # Проверено только в секторе MD (словесный мозг, 3 зерна); зрительный,

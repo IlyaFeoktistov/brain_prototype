@@ -37,6 +37,7 @@ def run(b, port, o: dict) -> None:
     sel["ca3"] = slice(b.areas["ca3"].E.start, b.areas["ca3"].E.start + c.npc)
     # Выход ассоциативной вниз (в EC и ядра) — L5 E (Area.output).
     sel["association L5"] = b.areas["association"].output.slice
+    sel["association L4"] = b.areas["association"].layers["L4"]["E"].slice
     nw, reps = int(o.get("words", 6)), int(o.get("reps", 5))
     on, read, off = word_port.ON_MS, word_port.READ_MS, word_port.OFF_MS
     # Покой клеток — средняя частота в тишине.

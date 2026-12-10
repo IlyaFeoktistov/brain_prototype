@@ -23,12 +23,19 @@ https://github.com/peter-u-diehl/stdp-mnist, локально ~/.brain/ext/diehl
   - перед каждым образом (учёба) — сумма входных весов каждой E = 78.
 Оценка: класс нейрона — по наибольшему среднему ответу; ответ сети — класс с наибольшей средней частотой своих.
 
+Правила: в выложенном коде — «пре и пост» (выше, rule=code); в статье числа 82.9 / 87.0 / 91.9 / 95.0% — степенное
+правило (rule=power): на спайк пост Δw = η (x_pre − x_tar)(w_max − w)^μ, след пре растёт на 1 при приходе; η 0.01, x_tar
+0.4, μ 0.2, τ пре 20 мс — неиспользуемые в коде параметры авторов (nu_ee_post, STDP_offset, exp_ee_post, tc_pre_ee).
+
+Итог (2026-12-10): веса авторов 400 E — 91.37% (авторы 91.56%); rule=power, 100 E, 40 000 — 82.43% (статья 82.9%) —
+контроль воспроизведён; rule=code, 100 E, 40 000 — 65–68% (у авторов чисел нет; около половины нейронов с шумными полями).
+
 Контроли авторов:
   test  — веса авторов (weights/, 400 E), 10 000 тестовых, классы по тем же тестовым (демо readme) → 91.56%;
-  train — n_e=100, 40 000 учебных, затем классы по учебным и проверка на тестовых → 82.9% (статья).
+  train — n_e=100, 40 000 учебных, rule=power, затем классы по учебным и проверка на тестовых → 82.9% (статья).
 
     .venv/bin/python tools/diehl_cook.py mode=test [n=10000]
-    .venv/bin/python tools/diehl_cook.py mode=train n_e=100 [n=40000] [assign=10000] [test=10000] [seed=0]
+    .venv/bin/python tools/diehl_cook.py mode=train n_e=100 rule=power timer=0.1 [n=40000] [assign=10000] [test=10000]
 """
 
 from __future__ import annotations
@@ -67,12 +74,12 @@ def from_list(path: Path, shape: tuple[int, int]) -> np.ndarray:
 
 
 @njit(cache=True)
-def run_example(rates, W, delay, theta, st, learn, steps_on, steps_rest, seed, timer_rate):
+def run_example(rates, W, delay, theta, st, learn, steps_on, steps_rest, seed, timer_rate, power):
     """
     Один образ steps_on шагов с входом rates (Гц) и покой steps_rest без входа. st — состояние (словарь массивов
     упакован в кортеж). Возвращает число спайков E за время образа по нейронам.
     """
-    (ve, ge_e, gi_e, timer, ref_e, vi, ge_i, gi_i, ref_i, q_i, q_j, q_n, t_pre, t_post, clock) = st
+    (ve, ge_e, gi_e, timer, ref_e, vi, ge_i, gi_i, ref_i, q_i, q_j, q_n, t_pre, t_post, clock, x_pre) = st
     n_in, n_e = W.shape
     counts = np.zeros(n_e)
     np.random.seed(seed)
@@ -88,9 +95,14 @@ def run_example(rates, W, delay, theta, st, learn, steps_on, steps_rest, seed, t
             j = q_j[slot, m]
             ge_e[j] += W[i, j]
             if learn:
-                t_pre[i, j] = t
-                w = W[i, j] - 0.0001 * np.exp(-(t - t_post[j]) / 20.0)
-                W[i, j] = w if w > 0.0 else 0.0
+                if power:
+                    # Степенное правило статьи: след пре растёт на 1 (x_pre — значение на момент t_pre).
+                    x_pre[i, j] = x_pre[i, j] * np.exp(-(t - t_pre[i, j]) / 20.0) + 1.0
+                    t_pre[i, j] = t
+                else:
+                    t_pre[i, j] = t
+                    w = W[i, j] - 0.0001 * np.exp(-(t - t_post[j]) / 20.0)
+                    W[i, j] = w if w > 0.0 else 0.0
         q_n[slot] = 0
         # Состояние (Эйлер), затем порог и сброс; спайки прошлого шага уже прибавлены в g.
         for j in range(n_e):
@@ -153,7 +165,14 @@ def run_example(rates, W, delay, theta, st, learn, steps_on, steps_rest, seed, t
                     p2 = np.exp(-(t - t_post[j]) / 40.0)
                     for i in range(n_in):
                         dtp = t - t_pre[i, j]
-                        if dtp >= 0.0:
+                        if power:
+                            # Δw = η (x_pre − x_tar)(w_max − w)^μ: η 0.01, x_tar 0.4, μ 0.2 (nu_ee_post, STDP_offset,
+                            # exp_ee_post кода авторов); для всех входов клетки, след без прихода — 0.
+                            xp = x_pre[i, j] * np.exp(-dtp / 20.0) if dtp < 1e8 else 0.0
+                            room = 1.0 - W[i, j]
+                            w = W[i, j] + 0.01 * (xp - 0.4) * (room if room > 0.0 else 0.0) ** 0.2
+                            W[i, j] = 0.0 if w < 0.0 else (1.0 if w > 1.0 else w)
+                        elif dtp >= 0.0:
                             w = W[i, j] + 0.01 * np.exp(-dtp / 20.0) * p2
                             W[i, j] = w if w < 1.0 else 1.0
                     t_post[j] = t
@@ -165,9 +184,10 @@ def new_state(n_in: int, n_e: int):
     return (np.full(n_e, -105.0), np.zeros(n_e), np.zeros(n_e), np.zeros(n_e), np.zeros(n_e),
             np.full(n_e, -100.0), np.zeros(n_e), np.zeros(n_e), np.zeros(n_e),
             np.zeros((DMAX, QCAP), np.int64), np.zeros((DMAX, QCAP), np.int64), np.zeros(DMAX, np.int64),
-            np.full((n_in, n_e), -1e9), np.full(n_e, -1e9), np.zeros(1))
+            np.full((n_in, n_e), -1e9), np.full(n_e, -1e9), np.zeros(1), np.zeros((n_in, n_e)))
 
 
+POWER = [False]   # rule=power — степенное правило статьи (82.9 / 87.0 / 91.9 / 95.0% получены им)
 TIMER_RATE = [100.0]   # мс таймера за мс: Brian 1 в СИ — 100.0 = 100 с/с (порог после рефрактерности 5 мс); порты Brian 2 — 0.1
 
 
@@ -180,7 +200,7 @@ def present(x, W, delay, theta, st, learn, seed) -> np.ndarray:
         STATS["repeats"] += 1
         if learn:
             W *= 78.0 / W.sum(0, keepdims=True)
-        c = run_example(x / 8.0 * intensity, W, delay, theta, st, learn, STEPS_ON, STEPS_REST, seed, TIMER_RATE[0])
+        c = run_example(x / 8.0 * intensity, W, delay, theta, st, learn, STEPS_ON, STEPS_REST, seed, TIMER_RATE[0], POWER[0])
         seed += 1
         if c.sum() >= 5:
             STATS["n"] += 1
@@ -218,6 +238,7 @@ def main(o: dict) -> None:
     rng = np.random.default_rng(seed)
     mode = o.get("mode", "test")
     TIMER_RATE[0] = float(o.get("timer", 100.0))
+    POWER[0] = o.get("rule", "code") == "power"
     xt, yt = load_mnist("test")
     if mode == "test":
         n_e = 400

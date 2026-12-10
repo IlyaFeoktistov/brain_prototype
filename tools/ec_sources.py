@@ -39,6 +39,12 @@ def by_source(b, area, r: torch.Tensor) -> dict[str, torch.Tensor]:
             continue
         pre = p.pre.long().clamp(max=len(r) - 1)
         add(owner(first), p.post.slice, (p.weight.float() * r[pre]).sum(1) / 1000.0 * tau[p.post.slice])
+    for post, pre, miss, w in b.tc_missing:
+        # Недостающие входы по месту (cfg.mf_local, tc_missing): события клетки с частотой её построенных пре.
+        if cells.start <= post.start < cells.stop:
+            pre = pre.clamp(max=len(r) - 1)
+            add(owner(int(pre.flatten()[0])) + " (по месту)", post.slice,
+                miss * float(w) * r[pre].mean(1) / 1000.0 * tau[post.slice])
     for post, pre, coeff, _rate, _, _ in b.mean_field:
         if cells.start <= post.start < cells.stop:
             add(owner(pre.start) + " (поле)", post.slice,
@@ -80,6 +86,17 @@ def main(o: dict) -> None:
                   a, c = d[i] - d[i].mean(), d[j] - d[j].mean()
                   den = float(a.norm() * c.norm())
                   cs.append(float((a * c).sum()) / den if den > 0 else float("nan"))
+          q = torch.quantile(d.flatten().float(), torch.tensor([0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999], device=d.device))
+          print(f"  {k:24s} прибавка по клеткам, квантили 0.1/1/10/50/90/99/99.9%: "
+                + " ".join(f"{float(x):+.2f}" for x in q) + " мВ")
+          if k != "association (по месту)" and "association (по месту)" in base:
+              # Сходится ли прибавка источника с прибавкой входа коры у тех же клеток (по каждому слову).
+              ref = torch.stack([dw[w]["association (по месту)"][E] + dw[w].get("association", 0 * d[0])[E]
+                                 for w in range(nw)])
+              cc = [float(torch.corrcoef(torch.stack([ref[i], d[i]]))[0, 1]) for i in range(nw)]
+              top = ref >= torch.quantile(ref.float(), 0.99, dim=1, keepdim=True)
+              print(f"  {k:24s} корр. с входом коры по клеткам {sum(cc) / nw:+.2f}; у 1% клеток с наибольшим входом "
+                    f"коры прибавка {float(d[top].mean()):+.2f} мВ (у прочих {float(d[~top].mean()):+.2f})")
           print(f"  {k:24s} в тишине {float(base[k][E].mean()):7.2f} мВ; прибавка на слово {float(d.mean()):+6.2f} мВ "
                 f"(разброс по клеткам {float(d.std(1).mean()):.2f}); корр. прибавок между словами {sum(cs) / len(cs):.2f}")
 

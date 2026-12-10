@@ -14,7 +14,8 @@ x_tar — та же доля следа активного входа, что у
 слова и корреляция «вес от слова» между словами.
 
     PYTHONPATH=tools:. .venv/bin/python tools/ec_dc.py [seed=1] [train=120] [words=6] [x_tar=0.042] [rule=power]
-        [theta=0.05] [homeo=off|dev] [cache=runs/ecdc_s1.pt | load=runs/ecdc_s1.pt]
+        [theta=0.05] [homeo=off|dev] [cache=runs/ecdc_s1.pt | load=runs/ecdc_s1.pt] [save=обученный.pt] [before=0]
+        [sources=1 — вместо меры после: вход своих клеток EC по источникам]
 """
 
 from __future__ import annotations
@@ -69,6 +70,51 @@ def selectivity(p, lab: torch.Tensor, nw: int, tag: str) -> None:
           f"{float(W.max() / W.mean()):.1f}", flush=True)
 
 
+def sources(b, port, nw: int, reps: int = 4) -> None:
+    """
+    Вход своих клеток EC по источникам (ec_sources.by_source: построенные синапсы, поле, события по месту): клетки
+    слова w — ответ на w выше покоя ×3 + 1 Гц в ≥ ½ первой половины предъявлений; прибавка входа к тишине (мВ) и
+    частота — на второй половине, на своё слово и на чужие.
+    """
+    from ec_sources import by_source
+    ec = b.areas["entorhinal"]
+    on, read, off = word_port.ON_MS, word_port.READ_MS, word_port.OFF_MS
+    silent, resp = [], {w: [] for w in range(nw)}
+    for _ in range(reps):
+        for w in range(nw):
+            r = b.observe(on, port.hear(w, on)) * on
+            r += b.observe(read - on, port.hear(None, read - on)) * (read - on)
+            resp[w].append(r / read)
+            b.observe(off - 2 * read + on, port.hear(None, off - 2 * read + on))
+            silent.append(b.observe(read - on, port.hear(None, read - on)))
+    r0 = torch.stack(silent).mean(0)
+    base = by_source(b, ec, r0)
+    E = slice(0, ec.E.size)
+    h = reps // 2
+    rest = r0[ec.E.slice]
+    own_src, oth_src, own_hz, oth_hz, n_cells = {}, {}, [], [], []
+    for w in range(nw):
+        first = torch.stack([x[ec.E.slice] for x in resp[w][:h]])
+        pick = (first > 3 * rest + 1.0).float().mean(0) >= 0.5
+        if not pick.any():
+            continue
+        n_cells.append(int(pick.sum()))
+        r_own = torch.stack(resp[w][h:]).mean(0)
+        r_oth = torch.stack([x for v in range(nw) if v != w for x in resp[v][h:]]).mean(0)
+        own_hz.append(float(r_own[ec.E.slice][pick].mean()))
+        oth_hz.append(float(r_oth[ec.E.slice][pick].mean()))
+        so, sx = by_source(b, ec, r_own), by_source(b, ec, r_oth)
+        for k in base:
+            own_src.setdefault(k, []).append(float((so[k] - base[k])[E][pick].mean()))
+            oth_src.setdefault(k, []).append(float((sx[k] - base[k])[E][pick].mean()))
+    print(f"свои клетки EC (по первой половине): {n_cells}; частота на второй половине — своё {sum(own_hz) / len(own_hz):.2f} "
+          f"Гц, чужие {sum(oth_hz) / len(oth_hz):.2f}, покой {float(rest.mean()):.2f}", flush=True)
+    for k in base:
+        a, c = own_src[k], oth_src[k]
+        print(f"  {k:28s} прибавка к тишине: своё {sum(a) / len(a):+6.2f} мВ, чужие {sum(c) / len(c):+6.2f} "
+              f"(в тишине {float(base[k][E].mean()):6.2f})", flush=True)
+
+
 def main(o: dict) -> None:
     t0 = time.time()
     seed = int(o.get("seed", 1))
@@ -113,7 +159,8 @@ def main(o: dict) -> None:
 
     lab = word_cells(b, port, nw)
     selectivity(p, lab, nw, "до")
-    ca3_words.run(b, port, {"words": nw, "reps": 4})
+    if o.get("before", "1") == "1":
+        ca3_words.run(b, port, {"words": nw, "reps": 4})
     on, off = word_port.ON_MS, word_port.OFF_MS
     order = torch.randint(0, nw, (n_train,), generator=torch.Generator().manual_seed(seed)).tolist()
     for i, w in enumerate(order):
@@ -136,7 +183,12 @@ def main(o: dict) -> None:
             selectivity(p, lab, nw, f"  после {i + 1}")
     b.dc_normalize()
     selectivity(p, lab, nw, "после")
-    ca3_words.run(b, port, {"words": nw, "reps": 4})
+    if o.get("save"):
+        torch.save(b.state_dict(), o["save"])
+    if o.get("sources") == "1":
+        sources(b, port, nw)
+    else:
+        ca3_words.run(b, port, {"words": nw, "reps": 4})
     print(f"всего {time.time() - t0:.0f} с", flush=True)
 
 

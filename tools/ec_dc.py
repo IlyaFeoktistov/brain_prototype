@@ -14,6 +14,7 @@ x_tar — та же доля следа активного входа, что у
 слова и корреляция «вес от слова» между словами.
 
     PYTHONPATH=tools:. .venv/bin/python tools/ec_dc.py [seed=1] [train=120] [words=6] [x_tar=0.042] [rule=power]
+        [theta=0.05] [homeo=off|dev] [cache=runs/ecdc_s1.pt | load=runs/ecdc_s1.pt]
 """
 
 from __future__ import annotations
@@ -84,6 +85,8 @@ def main(o: dict) -> None:
     cfg.dc_paths = (PATH,)
     cfg.dc_rule = o.get("rule", "power")
     cfg.dc_x_tar = float(o.get("x_tar", 0.042))
+    # theta=0 — без θ блока: порог держит гомеостаз мозга (homeo=dev — на учёбе с шагом развития).
+    cfg.dc_theta_mv = float(o.get("theta", cfg.dc_theta_mv))
     mind = Mind(cfg)
     mind.cfg.autosave = False
     b = mind.brain
@@ -92,15 +95,21 @@ def main(o: dict) -> None:
     p = next(q for q in b.dc if q.name == PATH)
     print(f"собран за {time.time() - t0:.0f} с; путь {PATH}: {tuple(p.pre.shape)} входов, правило {cfg.dc_rule}, "
           f"x_tar {cfg.dc_x_tar}", flush=True)
-    b.cfg.homeostasis = True
-    b.run(2500.0, port.hear(None, 2500.0))
-    for _ in range(int(o.get("adapt", 30))):
-        b.homeostasis_update(b.observe(1000.0, port.hear(None, 1000.0)))
-    b.cfg.homeostasis = False
+    if o.get("load"):
+        # Развитый мозг той же сборки (cache= прошлого прогона).
+        b.load_state_dict(torch.load(o["load"], map_location=b.device, weights_only=False))
+        print(f"развитый мозг из {o['load']} [{time.time() - t0:.0f} с]", flush=True)
+    else:
+        b.cfg.homeostasis = True
+        b.run(2500.0, port.hear(None, 2500.0))
+        for _ in range(int(o.get("adapt", 30))):
+            b.homeostasis_update(b.observe(1000.0, port.hear(None, 1000.0)))
+        b.cfg.homeostasis = False
+        print(f"развитие [{time.time() - t0:.0f} с]", flush=True)
+        if o.get("cache"):
+            torch.save(b.state_dict(), o["cache"])
     b.plasticity = False
-    print(f"развитие [{time.time() - t0:.0f} с]", flush=True)
-    if o.get("cache"):
-        torch.save(b.state_dict(), o["cache"])
+    homeo = o.get("homeo", "off")
 
     lab = word_cells(b, port, nw)
     selectivity(p, lab, nw, "до")
@@ -110,13 +119,20 @@ def main(o: dict) -> None:
     for i, w in enumerate(order):
         b.dc_normalize()
         b.dc_on = True
-        b.observe(on, port.hear(w, on))
-        b.observe(off - on, port.hear(None, off - on))
+        r = b.observe(on, port.hear(w, on)) * on
+        r += b.observe(off - on, port.hear(None, off - on)) * (off - on)
         b.dc_on = False
+        if homeo == "dev":
+            # Гомеостаз мозга с шагом развития (engine.homeostasis_update) по частотам предъявления.
+            b.cfg.homeostasis = True
+            b.homeostasis_update(r / off)
+            b.cfg.homeostasis = False
         if (i + 1) % 30 == 0:
             theta = (b.v_t - b.v_t_base)[b.areas["entorhinal"].E.slice]
+            ec = b.areas["entorhinal"].E.slice
             print(f"учёба {i + 1}/{n_train} [{time.time() - t0:.0f} с]; θ EC среднее {float(theta.mean()):.3f}, "
-                  f"макс {float(theta.max()):.2f} мВ", flush=True)
+                  f"макс {float(theta.max()):.2f} мВ; EC за последнее слово {float((r / off)[ec].mean()):.2f} Гц, "
+                  f"DG {float((r / off)[b.areas['dentate'].E.slice].mean()):.2f}", flush=True)
             selectivity(p, lab, nw, f"  после {i + 1}")
     b.dc_normalize()
     selectivity(p, lab, nw, "после")

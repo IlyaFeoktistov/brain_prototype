@@ -864,6 +864,16 @@ class BrainConfig:
     dc_tau_post2_ms: float = 40.0
     dc_theta_mv: float = 0.05
     dc_theta_tau_ms: float = 1e7
+    # Правило блока: "code" — выложенный код авторов (выше); "power" — степенное правило статьи, которым получены
+    # её числа (82.9% у 100 E за 40 000 показов; эталон tools/diehl_cook.py rule=power — 82.4%, CHAT_PLAN шаг 5 (в),
+    # цикл 24): спайк поста — Δw = dc_ltp · (x_pre − dc_x_tar) · (1 − w / (dc_cap · средний))^dc_mu для всех его
+    # входов, x_pre — след пре +1 на спайк (τ dc_tau_pre_ms); спайк пре веса не меняет. dc_ltp 0.1 и dc_cap 10 —
+    # η 0.01 и w_max 1 авторов в долях среднего веса (как у "code"); μ 0.2, x_tar 0.4 — неиспользуемые в коде
+    # параметры авторов (exp_ee_post, STDP_offset). x_tar 0.4 — для входа авторов: активный пиксель 43.6 Гц, след
+    # 0.87, x_tar — 0.46 следа активного входа; на другом входе — та же доля его следа (стенд пересчитывает).
+    dc_rule: str = "code"
+    dc_x_tar: float = 0.4
+    dc_mu: float = 0.2
     # Обучение с учителем на путях us_paths (engine._us): ΔW = η (S − φ(V)) ·
     # след пре — точечная форма правила (Pfister, Toyoizumi, Barber & Gerstner
     # 2006, https://doi.org/10.1162/neco.2006.18.6.1318), из которой Urbanczik &

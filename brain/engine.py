@@ -3918,7 +3918,8 @@ class SpikingBrain:
         """
         Шаг блока Diehl & Cook на путях self.dc (cfg.dc_*): спайк пре — LTD
         по следу поста₁, спайк поста — LTP по следу пре × следу поста₂ (до
-        сброса), затем следы спайков ← 1; веса — в долях среднего врождённого
+        сброса), затем следы спайков ← 1 (cfg.dc_rule "code"); у "power" —
+        спайк поста: Δw = ltp · (x_pre − x_tar) · (1 − w / w_max)^μ; веса — в долях среднего врождённого
         веса пути, в пределах [0, dc_cap]; спайк поста поднимает его порог
         v_t на dc_theta_mv.
         """
@@ -3928,9 +3929,22 @@ class SpikingBrain:
         self.dc_pre.mul_(math.exp(-dt / cfg.dc_tau_pre_ms))
         self.dc_post1.mul_(math.exp(-dt / cfg.dc_tau_post1_ms))
         self.dc_post2.mul_(math.exp(-dt / cfg.dc_tau_post2_ms))
-        self.dc_pre.copy_(torch.where(self.spikes > 0, 1.0, self.dc_pre))
+        power = cfg.dc_rule == "power"
+        if power:
+            # Степенное правило статьи: след пре растёт на 1 на спайк.
+            self.dc_pre.add_(self.spikes)
+        else:
+            self.dc_pre.copy_(torch.where(self.spikes > 0, 1.0, self.dc_pre))
 
         for p in self.dc:
+            if power:
+                post = slice(p.post.start, p.post.stop)
+                fired = self.spikes[post]
+                trace_pre = self.dc_pre.index_select(0, p.pre.flatten()).view(p.pre.shape)
+                room = (1.0 - p.weight / (cfg.dc_cap * p.dc_mean)).clamp_(min=0.0)
+                up = cfg.dc_ltp * (trace_pre - cfg.dc_x_tar) * room.pow(cfg.dc_mu) * fired[:, None]
+                p.weight.add_(up * p.dc_mean).clamp_(0.0, cfg.dc_cap * p.dc_mean)
+                continue
             post = slice(p.post.start, p.post.stop)
             pre = p.pre.flatten()
             fired_pre = self.spikes.index_select(0, pre).view(p.pre.shape)

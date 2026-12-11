@@ -82,7 +82,19 @@ class WordsLife:
     Жизнь мозга без глаза (cfg.organs без "eye", словесный мозг): окно за
     окном мозг слушает тишину порта слов (brain/body.Words). Экрана мира нет —
     поля экрана пустые, чтобы веб показывал пустую строку.
+
+    Реплика в чат — слова по очереди звучат в порту (как на стендах tools/word_port.py: 200 мс слово, окно чтения
+    0–300 мс, пауза до 600 мс; перед словом 300 мс тишины — покой). Ответ — где слово прошло: частота зон цепочки
+    кора → гиппокамп в окне слова против тишины и узнаёт ли зона слово среди слышанных — это прибор (как
+    электрод у Quiroga et al. 2005, https://doi.org/10.1038/nature03687), не решение мозга: прибавка к тишине
+    сравнивается косинусом со средней прибавкой каждого слышанного слова. Словарь (слово → номер в порту, по
+    порядку первого раза) — в файле рядом с мозгом (.words.json); отпечатки слов — только в памяти сервера.
     """
+
+    ON_MS, READ_MS, OFF_MS, REST_MS = 200.0, 300.0, 600.0, 300.0
+    MAX_WORDS = 8           # слов за реплику: каждое ~0.9 с модели (~8 с на карте)
+    ZONES = (("кора L4", "association", "L4"), ("кора L2/3", "association", "L23"), ("EC", "entorhinal", None),
+             ("DG", "dentate", None), ("CA3", "ca3", None), ("CA1", "ca1", None))
 
     def __init__(self, mind):
         from brain.body import Words
@@ -92,15 +104,80 @@ class WordsLife:
         self.port = Words.of(self.brain) if "words" in mind.cfg.organs else None
         self.line, self.gaze, self.pointer = "", 0.0, None
         self.halt = False
+        self.vocab_path = Path(mind.cfg.save_path).with_suffix(".words.json")
+        self.vocab: list[str] = []
+        if self.vocab_path.exists():
+            import json
+            self.vocab = json.loads(self.vocab_path.read_text(encoding="utf-8"))
+        self.prints: dict[str, dict[int, tuple[torch.Tensor, int]]] = {}
+        self.zones = []
+        b = self.brain
+        for title, name, layer in self.ZONES:
+            a = b.areas.get(name)
+            if a is None:
+                continue
+            if a.layers is not None:
+                cells = a.layers[layer or "L23"]["E"].slice
+            elif name == "ca3" and "ca3" in b.circuits:
+                cells = slice(a.E.start, a.E.start + b.circuits["ca3"].npc)   # пирамидные (как tools/ca3_words.py)
+            else:
+                cells = a.E.slice
+            self.zones.append((title, cells))
 
     def live(self, ms: float) -> str:
         sensory = self.port.hear(None, ms) if self.port is not None else None
         self.brain.observe(ms, sensory)
         return ""
 
+    def _word(self, word: str) -> int:
+        if word not in self.vocab:
+            if len(self.vocab) >= self.port.cfg.words_count:
+                raise ValueError(f"в порту слов {self.port.cfg.words_count} мест — все заняты: {' '.join(self.vocab)}")
+            import json
+            self.vocab.append(word)
+            self.vocab_path.write_text(json.dumps(self.vocab, ensure_ascii=False), encoding="utf-8")
+        return self.vocab.index(word)
+
+    def _hear(self, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Покой (тишина REST_MS) и ответ в окне чтения, частоты всех клеток."""
+
+        b, port = self.brain, self.port
+        rest = b.observe(self.REST_MS, port.hear(None, self.REST_MS))
+        r = b.observe(self.ON_MS, port.hear(w, self.ON_MS)) * self.ON_MS
+        r += b.observe(self.READ_MS - self.ON_MS, port.hear(None, self.READ_MS - self.ON_MS)) * (self.READ_MS - self.ON_MS)
+        b.observe(self.OFF_MS - self.READ_MS, port.hear(None, self.OFF_MS - self.READ_MS))
+        return rest, r / self.READ_MS
+
     def reply(self, text: str) -> str:
-        return ("Чат словами в вебе ещё не подключён (порт слов есть — CHAT_PLAN шаги 4–6); "
-                "мозг живёт, его клетки видны на карте и в срезах.")
+        if self.port is None:
+            return "у этого мозга нет порта слов (орган «слова») — слово подать некуда"
+        words = text.lower().split()[: self.MAX_WORDS]
+        out = []
+        for word in words:
+            w = self._word(word)
+            rest, resp = self._hear(w)
+            heard = 1 + max((self.prints.get(t, {}).get(w, (None, 0))[1] for t, _ in self.zones), default=0)
+            out.append(f"«{word}» — слово {w + 1} порта, слышит {heard}-й раз")
+            for title, cells in self.zones:
+                r0, r1 = float(rest[cells].mean()), float(resp[cells].mean())
+                gain = (resp[cells] - rest[cells]).float()
+                book = self.prints.setdefault(title, {})
+                guess = ""
+                others = {v: p for v, (p, _) in book.items()}
+                if len(others) >= 2:
+                    sims = {v: float(torch.nn.functional.cosine_similarity(gain, p, dim=0)) for v, p in others.items()}
+                    best = max(sims, key=sims.get)
+                    second = max((x for v, x in sims.items() if v != best), default=0.0)
+                    mark = "✓" if best == w else "✗"
+                    guess = f"  {mark} похоже на «{self.vocab[best]}» ({sims[best]:+.2f}, следующее {second:+.2f})"
+                elif w not in book:
+                    guess = "  (узнавание — когда зона слышала хотя бы 2 слова)"
+                old, n = book.get(w, (torch.zeros_like(gain), 0))
+                book[w] = ((old * n + gain) / (n + 1), n + 1)
+                out.append(f"  {title:9s} {r0:5.2f} → {r1:5.2f} Гц{guess}")
+        if len(text.split()) > self.MAX_WORDS:
+            out.append(f"(прозвучали первые {self.MAX_WORDS} слов)")
+        return "\n".join(out)
 
 
 class BrainHost:

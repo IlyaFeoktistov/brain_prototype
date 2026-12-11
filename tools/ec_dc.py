@@ -15,7 +15,7 @@ x_tar — та же доля следа активного входа, что у
 
     PYTHONPATH=tools:. .venv/bin/python tools/ec_dc.py [seed=1] [train=120] [words=6] [x_tar=0.042] [rule=power]
         [theta=0.05] [homeo=off|dev] [cache=runs/ecdc_s1.pt | load=runs/ecdc_s1.pt] [save=обученный.pt] [before=0]
-        [sources=1 — перед мерой после: вход своих клеток EC по источникам] [ec_local=k_ei,ei,k_ie,ie]
+        [sources=1 — перед мерой после: вход своих клеток EC по источникам] [ec_local=k_ei,ei,k_ie,ie] [ec_sheet=1]
 """
 
 from __future__ import annotations
@@ -134,6 +134,9 @@ def main(o: dict) -> None:
         anatomy.NUCLEI["entorhinal"] = (frac, (int(k_ei), ei, int(k_ie), ie) + tuple(loc[4:]))
     cfg = BrainConfig()
     cfg.seed, cfg.size, cfg.organs, cfg.circuit_fp32 = seed, "small", ("words",), True
+    if o.get("ec_sheet") == "1":
+        # Местный контур EC листом (cfg.nucleus_sheet, цикл 33): плотность MEC L2 мыши, σ 125 мкм, p Couey ÷ 0.84.
+        cfg.nucleus_sheet = (("entorhinal", 10900.0, 0.125, 0.37 / 0.84, 0.54 / 0.84),)
     cfg.dc_paths = (PATH,)
     # ev= — ёмкость таблицы событий шага (доля синапсов; плотный контур EC даёт больше событий за шаг).
     cfg.event_capacity = float(o.get("ev", cfg.event_capacity))

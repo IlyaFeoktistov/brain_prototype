@@ -1279,6 +1279,41 @@ class SpikingBrain:
 
         return cache[pop.name]
 
+    def _nucleus_place(self, area) -> torch.Tensor:
+        """Места клеток ядра на листе (мм, равномерно; cfg.nucleus_sheet), один раз на зону."""
+
+        if not hasattr(self, "nucleus_pos"):
+            self.nucleus_pos = {}
+        if area.name not in self.nucleus_pos:
+            density = {row[0]: row[1] for row in self.cfg.nucleus_sheet}[area.name]
+            n = sum(p.size for _, p in area.populations)
+            side = math.sqrt(n / density)
+            g = torch.Generator(device=self.device).manual_seed(self.cfg.seed * 104729 + area.cells.start)
+            self.nucleus_pos[area.name] = (torch.rand(n, 2, generator=g, device=self.device) * side, side)
+        return self.nucleus_pos[area.name]
+
+    def _nucleus_sheet_pre(self, area, pre: Population, post: Population, p0: float, density: float,
+                           sigma: float) -> tuple[torch.Tensor, int]:
+        """
+        Местные партнёры ядра листом (cfg.nucleus_sheet): входов k = p0·ρ_пре·2πσ² (ожидаемое число при вероятности
+        связи p0·exp(−d²/2σ²)), выбор без повторов с весом exp(−d²/2σ²), расстояние на торе (края листа замкнуты).
+        """
+
+        pos, side = self._nucleus_place(area)
+        a = pos[post.start - area.cells.start: post.stop - area.cells.start]
+        b = pos[pre.start - area.cells.start: pre.stop - area.cells.start]
+        rho = pre.size / side ** 2
+        k = max(1, min(pre.size - (pre is post), round(p0 * rho * 2 * math.pi * sigma ** 2)))
+        out = []
+        for chunk in torch.split(torch.arange(post.size, device=self.device), 512):
+            d = (a[chunk, None, :] - b[None, :, :]).abs()
+            d = torch.minimum(d, side - d)
+            w = torch.exp(-(d ** 2).sum(-1) / (2 * sigma ** 2)) + 1e-12
+            if pre is post:
+                w[torch.arange(len(chunk), device=self.device), chunk] = 0.0
+            out.append(torch.multinomial(w, k, replacement=False, generator=self.generator))
+        return pre.start + torch.cat(out), k
+
     def _sheet_pre(self, spec, area, post: Population, k: int, pre_pop: Population, sigma_mm: float) -> torch.Tensor:
         """k источников без повторов, вероятность ∝ exp(−d² / 2σ²) по листу."""
 
@@ -1750,6 +1785,12 @@ class SpikingBrain:
                 local = spec.name == "lgn" or (
                     spec.name == "mgn" and cfg.relay_local_inhibition) or spec.name in ("cn", "ic")
                 index = self._lgn_local(area, pre, post, built) if local else None
+                sheet = {row[0]: row[1:] for row in cfg.nucleus_sheet}.get(spec.name)
+                if sheet is not None and name in ("E->I", "I->E"):
+                    density, sigma, p_ei, p_ie = sheet
+                    index, built = self._nucleus_sheet_pre(area, pre, post, p_ei if name == "E->I" else p_ie, density,
+                                                           sigma)
+                    root = 1.0
 
                 if spec.name == "cn" and name == "I->E" and index is not None:
                     index = self._cn_d_stellate_out(area, index)

@@ -3080,8 +3080,22 @@ class SpikingBrain:
 
                 ec = self.areas[net["ec_area"]].E
                 pick = torch.randperm(ec.size, generator=self.generator, device=self.generator.device)[: int(net["ec_cells"])]
-                c = ChavlisDG(net, area, self.cfg.dt_ms, self.device, self.generator,
-                              torch.sort(pick).values.to(self.device) + ec.start)
+                pick = torch.sort(pick).values.to(self.device)
+                pool = int(self.cfg.dg_ec_pool)
+                if pool > 1:
+                    # Вход авторов — участок клеток EC (cfg.dg_ec_pool): соседи на листе или случайные.
+                    ec_area = self.areas[net["ec_area"]]
+                    if getattr(self, "nucleus_pos", {}).get(ec_area.name) is not None:
+                        pos, side = self.nucleus_pos[ec_area.name]
+                        e_pos = pos[ec.start - ec_area.cells.start: ec.stop - ec_area.cells.start]
+                        d = (e_pos[pick][:, None, :] - e_pos[None, :, :]).abs()
+                        d = torch.minimum(d, side - d).pow(2).sum(-1)
+                        pick = d.topk(pool, dim=1, largest=False).indices
+                    else:
+                        extra = torch.randint(0, ec.size, (len(pick), pool - 1), generator=self.generator,
+                                              device=self.generator.device).to(self.device)
+                        pick = torch.cat([pick[:, None], extra], 1)
+                c = ChavlisDG(net, area, self.cfg.dt_ms, self.device, self.generator, pick + ec.start)
             elif net.get("model") == "lindahl":
                 # Префронтальная петля BG Lindahl 2016 (brain/bg_pfc.py): вход — спайки клеток
                 # коры (net["cortex"]) на попугаи входов авторов.

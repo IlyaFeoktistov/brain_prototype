@@ -148,8 +148,10 @@ class ChavlisDG:
         self.n_gc, self.n_int = n_gc, n_int
         self.type_of = torch.cat([torch.full((self.size[g],), i, dtype=torch.long) for i, g in enumerate(NAMES)]).to(device)
         self.topo = False
+        # Входные клетки EC: [400] или [400, участок] (cfg.dg_ec_pool — вход авторов срабатывает от любой клетки участка).
         self.ec_cells = ec_cells.to(device=device, dtype=torch.long)
-        n_ec = len(self.ec_cells)
+        self.ec_pool = self.ec_cells if self.ec_cells.dim() == 2 else self.ec_cells[:, None]
+        n_ec = self.ec_pool.shape[0]
         if n_ec != int(net["ec_cells"]):
             raise ValueError(f"зубчатая Chavlis: входных клеток EC {n_ec}, у авторов {net['ec_cells']}")
         mats = DATA / net["matrices"]
@@ -449,7 +451,7 @@ class ChavlisDG:
         подшаге. Возвращает (v сом, спайки шага).
         """
 
-        ec = brain_spikes.index_select(0, self.ec_cells) > 0
+        ec = (brain_spikes.index_select(0, self.ec_pool.reshape(-1)).view(self.ec_pool.shape) > 0).any(1)
         quiet = torch.zeros_like(ec)
         ext_pa = ext_mv.to(self.dtype) * self.gain
         spikes = torch.zeros(self.n, dtype=torch.bool, device=self.device)

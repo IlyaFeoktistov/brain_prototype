@@ -137,6 +137,8 @@ def main(o: dict) -> None:
     if o.get("ec_sheet") == "1":
         # Местный контур EC листом (cfg.nucleus_sheet, цикл 33): плотность MEC L2 мыши, σ 125 мкм, p Couey ÷ 0.84.
         cfg.nucleus_sheet = (("entorhinal", 10900.0, 0.125, 0.37 / 0.84, 0.54 / 0.84),)
+    # dg_pool= — клеток EC за входом сети Chavlis (cfg.dg_ec_pool, цикл 34).
+    cfg.dg_ec_pool = int(o.get("dg_pool", cfg.dg_ec_pool))
     cfg.dc_paths = (PATH,)
     # ev= — ёмкость таблицы событий шага (доля синапсов; плотный контур EC даёт больше событий за шаг).
     cfg.event_capacity = float(o.get("ev", cfg.event_capacity))

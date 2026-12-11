@@ -15,7 +15,7 @@ x_tar — та же доля следа активного входа, что у
 
     PYTHONPATH=tools:. .venv/bin/python tools/ec_dc.py [seed=1] [train=120] [words=6] [x_tar=0.042] [rule=power]
         [theta=0.05] [homeo=off|dev] [cache=runs/ecdc_s1.pt | load=runs/ecdc_s1.pt] [save=обученный.pt] [before=0]
-        [sources=1 — вместо меры после: вход своих клеток EC по источникам]
+        [sources=1 — перед мерой после: вход своих клеток EC по источникам]
 """
 
 from __future__ import annotations
@@ -187,8 +187,7 @@ def main(o: dict) -> None:
         torch.save(b.state_dict(), o["save"])
     if o.get("sources") == "1":
         sources(b, port, nw)
-    else:
-        ca3_words.run(b, port, {"words": nw, "reps": 4})
+    ca3_words.run(b, port, {"words": nw, "reps": 4})
     print(f"всего {time.time() - t0:.0f} с", flush=True)
 
 

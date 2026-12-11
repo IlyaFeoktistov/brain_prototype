@@ -1590,13 +1590,14 @@ class SpikingBrain:
                             )
                             if proj is not None:
                                 proj.data_weight = True
-                                if local:
-                                    self.tc_missing.append((post, proj.pre.long(), max(0.0, k_data - k), weight))
+                                if local and k_data > k:
+                                    # Путь целиком (k = k_data): недостающих нет — без пустого прохода по пре.
+                                    self.tc_missing.append((post, proj.pre.long(), k_data - k, weight))
                             continue
 
                         proj = self._connect(name, pre, post, k, (weight * root, weight * root), pre_index=pre_index)
-                        if proj is not None and local:
-                            self.tc_missing.append((post, proj.pre.long(), max(0.0, k_data - k), weight))
+                        if proj is not None and local and k_data > k:
+                            self.tc_missing.append((post, proj.pre.long(), k_data - k, weight))
 
                         if proj is not None and spec.name in cfg.vogels_areas and (src_kind, dst_kind) == ("PV", "E"):
                             # Пластичность торможения PV → E (Vogels et al. 2011;
@@ -1881,7 +1882,8 @@ class SpikingBrain:
                 topographic=path.topographic, retinotopic=path.retinotopic, pre_index=index,
             )
 
-            if proj is not None and local_missing is not None:
+            if proj is not None and local_missing is not None and local_missing[0] > 0:
+                # Путь целиком (setk, k = k_data): недостающих нет — без пустого прохода по пре каждый шаг.
                 self.tc_missing.append((post, proj.pre.long(), local_missing[0], local_missing[1]))
             if proj is not None:
                 proj.dendrite = top_down
@@ -2065,7 +2067,8 @@ class SpikingBrain:
                     if sensor.wiring == "oriented" and cfg.tc_missing_independent:
                         # Недостающие — своими событиями (cfg.tc_missing_independent):
                         # построенные с весом по данным, остальное — _tc_missing.
-                        self.tc_missing.append((pop, (pre + relay.E.start).long(), max(0.0, k_data - built), w))
+                        if k_data > built:
+                            self.tc_missing.append((pop, (pre + relay.E.start).long(), k_data - built, w))
                         scale = 1.0
                     elif sensor.wiring in ("oriented", "tonotopic"):
                         # Все таламические входы клетки — из её места поля (у слуха — её полосы)
@@ -2566,6 +2569,9 @@ class SpikingBrain:
                 p.pre = pre[offset: offset + n].view(shape)
                 p.weight = weight[offset: offset + n].view(shape)
                 p.offset = offset
+                # Плоское хранилище: шаг в графе пишет веса в него по индексам (изменение через вид p.weight
+                # torch.compile превращает в копию всего хранилища на шаг).
+                p.flat_weight = weight
                 offset += n
 
             if dummy:
@@ -3146,6 +3152,9 @@ class SpikingBrain:
             for p in self.dc:
                 self.dc_post[p.post.slice] = True
             self.v_t_base = self.v_t.clone()
+            # Правило "power" меняет веса только у выстреливших клеток поста: их строки — nonzero_static ёмкостью
+            # DC_FIRED (без синхронизации в графе); не вместившиеся считаются (dc_lost), прогон останавливается.
+            self.dc_lost = torch.zeros(1, dtype=torch.long, device=self.device)
         self.dc_on = False
         if getattr(self, "vogels_spike", None):
             # Следы правила Vogels по спайкам (_vogels): +1 на спайк, τ cfg.vogels_tau_ms.
@@ -3337,6 +3346,9 @@ class SpikingBrain:
     # Шагов в одном запуске. На GPU CHUNK шагов записаны
     # в CUDA Graph и запускаются одной командой.
     CHUNK = 10
+    # Ёмкость строк правила "power" (_dc) за шаг: 1024 из 10⁴ клеток EC — 10% за 0.5 мс (в покое ~25 на шаг,
+    # ~3–5 Гц); больше — только при судорогах, тогда прогон останавливается (_check_overflow).
+    DC_FIRED = 1024
 
     def _step(self, heard_now: torch.Tensor, plastic: bool) -> None:
         """
@@ -3938,12 +3950,22 @@ class SpikingBrain:
 
         for p in self.dc:
             if power:
+                # Только строки выстреливших клеток поста (у остальных Δw = 0, а веса уже в [0, cap] — dc_normalize):
+                # то же, что счёт по всей матрице, без проходов по 10⁷ весов каждый шаг. Места сверх выстреливших —
+                # строка первой выстрелившей (fill 0 → её же индекс): одинаковые строки пишут одно и то же.
                 post = slice(p.post.start, p.post.stop)
                 fired = self.spikes[post]
-                trace_pre = self.dc_pre.index_select(0, p.pre.flatten()).view(p.pre.shape)
-                room = (1.0 - p.weight / (cfg.dc_cap * p.dc_mean)).clamp_(min=0.0)
-                up = cfg.dc_ltp * (trace_pre - cfg.dc_x_tar) * room.pow(cfg.dc_mu) * fired[:, None]
-                p.weight.add_(up * p.dc_mean).clamp_(0.0, cfg.dc_cap * p.dc_mean)
+                cap = min(self.DC_FIRED, fired.shape[0])
+                rows = torch.nonzero_static(fired, size=cap, fill_value=-1).squeeze(1)
+                self.dc_lost.add_(((fired > 0).sum() - cap).clamp(min=0))
+                rows = torch.where(rows < 0, rows[0].clamp(min=0), rows)
+                k = p.weight.shape[1]
+                at = (p.offset + rows[:, None] * k + torch.arange(k, device=rows.device)).flatten()
+                w = p.flat_weight.index_select(0, at).view(-1, k)
+                trace_pre = self.dc_pre.index_select(0, p.pre.index_select(0, rows).flatten()).view(w.shape)
+                room = (1.0 - w / (cfg.dc_cap * p.dc_mean)).clamp_(min=0.0)
+                up = cfg.dc_ltp * (trace_pre - cfg.dc_x_tar) * room.pow(cfg.dc_mu) * fired.index_select(0, rows)[:, None]
+                p.flat_weight.index_copy_(0, at, (w + up * p.dc_mean).clamp_(0.0, cfg.dc_cap * p.dc_mean).flatten())
                 continue
             post = slice(p.post.start, p.post.stop)
             pre = p.pre.flatten()
@@ -3984,6 +4006,8 @@ class SpikingBrain:
 
         for p in self.dc:
             p.weight.mul_(p.dc_sum / p.weight.sum(1, keepdim=True).clamp_min(1e-12))
+            # Пределы [0, cap] — сразу (шаг правила "power" трогает только строки выстреливших).
+            p.weight.clamp_(0.0, self.cfg.dc_cap * p.dc_mean)
 
     def _chunk(self, plastic: bool) -> None:
         step = self._compiled_step()
@@ -4136,6 +4160,10 @@ class SpikingBrain:
         (диагностика переполнения). Счётчик обнуляют стенды — тогда
         отсчёт заново.
         """
+
+        if getattr(self, "dc_lost", None) is not None and int(self.dc_lost) > 0:
+            raise RuntimeError(f"блок Diehl & Cook: выстрелило больше DC_FIRED = {self.DC_FIRED} клеток поста за шаг "
+                               f"({int(self.dc_lost)} строк без учёбы) — поднять Engine.DC_FIRED")
 
         lost = float(self.dropped) + sum(float(c.dropped) for c in self.circuits.values())
         seen = getattr(self, "_dropped_seen", 0.0)

@@ -33,7 +33,8 @@ thalamus) — моторная петля, её не трогаем.
   - вход мозга в мВ (ext_mv: вещества и пр.) клеткам сети не идёт — путей в зону нет [стык].
 
 Шаг без синхронизаций с процессором (пишется в CUDA Graph): спайки сети — плотным списком постоянной
-ёмкости (nonzero_static), синапсы выстреливших — окном max_deg, лишние — в фиктивный синапс с весом 0.
+ёмкости (nonzero_static), синапсы выстреливших — плотным списком SYN_CAPACITY, лишние — в фиктивный синапс с
+весом 0.
 """
 
 from __future__ import annotations
@@ -118,8 +119,12 @@ class Stde:
     STATE = ("g", "pos", "neg", "s_neg")
 
 # Спайков сети за подшаг 0.1 мс, не больше: в покое ~2 (MSN 9492 × ~0.5 Гц, FSI 200 × 15, GPe 165 × 40,
-# STN 49 × 10, SNr 94 × 30 Гц → ~1.6 за 0.1 мс); с запасом на залпы. Сверх — счётчик dropped.
-SPIKE_CAPACITY = 64
+# STN 49 × 10, SNr 94 × 30 Гц → ~1.6 за 0.1 мс); с запасом на залпы (пик на словах — 23, profile_ecdc). Сверх — dropped.
+SPIKE_CAPACITY = 128
+# Синапсов выстреливших за подшаг, не больше: в покое ~1.6 спайка × ~673 синапса (средняя степень) ≈ 1.1·10³;
+# пик на словах 18 881 (tools/profile_ecdc.py, 3 с); 32 768 — ×1.7 запаса (цена шага растёт с ёмкостью). Плотный список вместо окна 64 × max_deg
+# (157·10³ мест, почти все — фиктивные): те же синапсы в том же порядке. Сверх — счётчик dropped, пик — syn_peak.
+SYN_CAPACITY = 1 << 15
 
 
 def channels(par: dict, n: int) -> dict:
@@ -177,6 +182,11 @@ class LindahlZone:
         if area.E.size != sz - sa or area.I.size != sa or area.I.start != area.E.stop:
             raise ValueError(f"BG Lindahl: нужно {sz - sa} SNr и {sa} прочих подряд, в зоне {area.E.size} и {area.I.size}")
         self.n = n.N
+        # Кольцо задержек — плоское хранилище, n.ring [D, 6, 1, N] — его вид (стенд и сохранение как прежде). Шаг
+        # пишет и читает только плоское: изменение через вид в графе torch.compile копирует всё кольцо (6.6·10⁶) на шаг.
+        self.ring = n.ring.reshape(-1).clone()
+        n.ring = self.ring.view(n.ring.shape)
+        self.slot_cells = torch.arange(6 * n.N, device=device)
         # Порядок зоны: SNr, затем остальные (номера сети 0 … sa−1).
         self.order = torch.cat([torch.arange(sa, sz), torch.arange(0, sa)]).to(device)
 
@@ -256,6 +266,9 @@ class LindahlZone:
         self.ptr = torch.cat([n.ptr[: n.N], torch.zeros(1, dtype=n.ptr.dtype, device=n.ptr.device)])
         self.deg = torch.cat([deg, torch.zeros(1, dtype=deg.dtype, device=deg.device)])
         self.ar = torch.arange(self.max_deg, device=device)
+        self.ar_syn = torch.arange(SYN_CAPACITY, device=device)
+        self.syn_peak = torch.zeros(1, dtype=torch.long, device=device)
+        self.spike_peak = torch.zeros(1, dtype=torch.long, device=device)
         self.dropped = torch.zeros(1, dtype=torch.long, device=device)
         self.k = torch.zeros(1, dtype=torch.long, device=device)
         self.v = torch.zeros(self.n, device=device)
@@ -302,11 +315,18 @@ class LindahlZone:
 
         n = self.net
         fired = torch.nonzero_static(spk[0], size=SPIKE_CAPACITY, fill_value=n.N).squeeze(1)
+        self.spike_peak.copy_(torch.maximum(self.spike_peak, spk[0].sum()))
         self.dropped.add_((spk[0].sum() - SPIKE_CAPACITY).clamp(min=0))
         start = self.ptr.index_select(0, fired)
         deg = self.deg.index_select(0, fired)
-        j = start[:, None] + self.ar[None, :]
-        j = torch.where(self.ar[None, :] < deg[:, None], j, self.dummy).reshape(-1)
+        # Синапсы выстреливших подряд: место pos принадлежит клетке owner (первая, у которой csum > pos).
+        csum = torch.cumsum(deg, 0)
+        total = csum[-1:]
+        self.syn_peak.copy_(torch.maximum(self.syn_peak, total))
+        self.dropped.add_((total - SYN_CAPACITY).clamp(min=0))
+        owner = torch.searchsorted(csum, self.ar_syn, right=True).clamp(max=SPIKE_CAPACITY - 1)
+        j = start.index_select(0, owner) + self.ar_syn - (csum - deg).index_select(0, owner)
+        j = torch.where(self.ar_syn < total, j, self.dummy)
         bj = torch.zeros_like(j)
         self._deliver_events(j, bj, t_spk, k)
 
@@ -339,7 +359,7 @@ class LindahlZone:
         val = torch.where(real, n.w[j] * dy, n.w[j])
         slot = (k + n.dl[j]) % D
         flat = ((slot * 6 + n.rc[j]) * B + bj) * N + n.tgt[j]
-        n.ring.view(-1).index_add_(0, flat, val.to(n.ring.dtype))
+        self.ring.index_add_(0, flat, val.to(self.ring.dtype))
 
     def _deliver_inputs(self, cin: torch.Tensor, k: torch.Tensor, extra: torch.Tensor | None = None) -> None:
         """Как Net._deliver (входы): все синапсы входов разом, 1-1, статические. extra [1, входов] —
@@ -353,7 +373,7 @@ class LindahlZone:
         if extra is not None:
             c = c + torch.where(self.in_learned, extra[0, n.in_src], 0.0)
         val = c.to(torch.float64) * n.in_w
-        n.ring.view(-1).index_add_(0, base, val.to(n.ring.dtype))
+        self.ring.index_add_(0, base, val.to(self.ring.dtype))
 
     def cortex_counts(self, brain_spikes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Спайки попугаев коры за прошлый шаг мозга [1, входов] и прибавка выученных весов (или None)."""
@@ -398,9 +418,10 @@ class LindahlZone:
             V, u, gs, spk = n._sub(n.P, n.V, n.u, n.gs, n.izh, n.erev, n.dopf, n.nact, n.sact, n.dec,
                                    n.nsub, DT / n.nsub)
             slot = self.k % n.D
-            ring_slot = n.ring.index_select(0, slot).squeeze(0)
+            at = slot * (6 * n.N) + self.slot_cells
+            ring_slot = self.ring.index_select(0, at).view(6, 1, n.N)
             n.gs.copy_(gs + ring_slot.to(gs.dtype))
-            n.ring.index_fill_(0, slot, 0.0)
+            self.ring.index_fill_(0, at, 0.0)
             n.V.copy_(V)
             n.u.copy_(u)
             t_now = (self.k + 1).to(torch.float64) * DT

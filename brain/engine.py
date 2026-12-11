@@ -4560,7 +4560,16 @@ class SpikingBrain:
             total = torch.zeros(self.homeo_npop, device=self.device).index_add_(0, self.homeo_pop, rate)
             count = torch.zeros(self.homeo_npop, device=self.device).index_add_(
                 0, self.homeo_pop, torch.ones_like(rate))
-            rate = (total / count.clamp_min(1.0)).index_select(0, self.homeo_pop)
+            pop_rate = (total / count.clamp_min(1.0)).index_select(0, self.homeo_pop)
+            if cfg.homeostasis_cell_areas:
+                if getattr(self, "homeo_cell", None) is None:
+                    self.homeo_cell = torch.zeros(self.n, dtype=torch.bool, device=self.device)
+                    for name in cfg.homeostasis_cell_areas:
+                        if name in self.areas:
+                            self.homeo_cell[self.areas[name].cells] = True
+                rate = torch.where(self.homeo_cell, rate, pop_rate)
+            else:
+                rate = pop_rate
         step = cfg.homeostasis_step_mv * torch.log((self.homeo_target + 0.5) / (rate + 0.5))
         new = (self.homeo_shift + torch.where(on, step, 0.0)).clamp(-cfg.homeostasis_max_mv, cfg.homeostasis_max_mv)
         self.bias[: self.n] += new - self.homeo_shift

@@ -15,7 +15,7 @@ x_tar — та же доля следа активного входа, что у
 
     PYTHONPATH=tools:. .venv/bin/python tools/ec_dc.py [seed=1] [train=120] [words=6] [x_tar=0.042] [rule=power]
         [theta=0.05] [homeo=off|dev] [cache=runs/ecdc_s1.pt | load=runs/ecdc_s1.pt] [save=обученный.pt] [before=0]
-        [sources=1 — перед мерой после: вход своих клеток EC по источникам] [ec_local=k_ei,ei,k_ie,ie] [ec_sheet=1]
+        [sources=1 — перед мерой после: вход своих клеток EC по источникам] [ec_local=k_ei,ei,k_ie,ie] [ec_sheet=1] [dg_pool=1] [dg_tm=0] [homeo_cell=1]
 """
 
 from __future__ import annotations
@@ -141,6 +141,9 @@ def main(o: dict) -> None:
     cfg.dg_ec_pool = int(o.get("dg_pool", cfg.dg_ec_pool))
     # dg_tm=1 — синапс EC → GC Madar/Bird (cfg.dg_ec_tm, цикл 35).
     cfg.dg_ec_tm = o.get("dg_tm", "0") == "1"
+    # homeo_cell=1 — клеточный регулятор EC (cfg.homeostasis_cell_areas, цикл 36).
+    if o.get("homeo_cell") == "1":
+        cfg.homeostasis_cell_areas = ("entorhinal",)
 
     cfg.dc_paths = (PATH,)
     # ev= — ёмкость таблицы событий шага (доля синапсов; плотный контур EC даёт больше событий за шаг).

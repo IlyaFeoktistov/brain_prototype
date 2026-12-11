@@ -15,7 +15,7 @@ x_tar — та же доля следа активного входа, что у
 
     PYTHONPATH=tools:. .venv/bin/python tools/ec_dc.py [seed=1] [train=120] [words=6] [x_tar=0.042] [rule=power]
         [theta=0.05] [homeo=off|dev] [cache=runs/ecdc_s1.pt | load=runs/ecdc_s1.pt] [save=обученный.pt] [before=0]
-        [sources=1 — перед мерой после: вход своих клеток EC по источникам]
+        [sources=1 — перед мерой после: вход своих клеток EC по источникам] [ec_local=k_ei,ei,k_ie,ie]
 """
 
 from __future__ import annotations
@@ -126,9 +126,17 @@ def main(o: dict) -> None:
         return [dataclasses.replace(p, k=p.k_data) if (p.src == "association" and p.dst == "entorhinal") else p
                 for p in full(c)]
     anatomy.pathways = with_k
+    if o.get("ec_local"):
+        # ec_local=k_ei,ei,k_ie,ie — местный контур EC (E → I входов и PSP мВ, I → E входов и PSP мВ), прочее — как в
+        # anatomy.NUCLEI (проверка подозреваемого, цикл 31: связность Couey et al. 2013).
+        k_ei, ei, k_ie, ie = (float(x) for x in o["ec_local"].split(","))
+        frac, loc = anatomy.NUCLEI["entorhinal"]
+        anatomy.NUCLEI["entorhinal"] = (frac, (int(k_ei), ei, int(k_ie), ie) + tuple(loc[4:]))
     cfg = BrainConfig()
     cfg.seed, cfg.size, cfg.organs, cfg.circuit_fp32 = seed, "small", ("words",), True
     cfg.dc_paths = (PATH,)
+    # ev= — ёмкость таблицы событий шага (доля синапсов; плотный контур EC даёт больше событий за шаг).
+    cfg.event_capacity = float(o.get("ev", cfg.event_capacity))
     cfg.dc_rule = o.get("rule", "power")
     cfg.dc_x_tar = float(o.get("x_tar", 0.042))
     # theta=0 — без θ блока: порог держит гомеостаз мозга (homeo=dev — на учёбе с шагом развития).

@@ -57,6 +57,13 @@ HIST = 128  # подшагов истории спайков: задержки �
 # Каналы тока синапсов: AMPA и ГАМК без блока, NMDA — с Mg-блоком.
 AMPA, NMDA, GABA = 0, 1, 2
 E_GABA = -86.0  # мВ (стр. 970–1130)
+# Синапс EC → GC Madar/Bird (cfg.dg_ec_tm): мест выброса 40, вероятность первого выброса 0.325, восстановление 500 мс,
+# облегчение 9 мс (Bird et al. 2024 по Madar et al. 2019 — латеральный перфорантный путь мыши, срез).
+TM_N, TM_USE, TM_TREC, TM_TFACIL = 40, 0.325, 500.0, 9.0
+# Связей EC → GC с приходом за подшаг 0.1 мс, не больше: спайки EC за шаг мозга 0.5 мс приходят в первый подшаг —
+# 400 клеток × ~2 Гц × 0.5 мс ≈ 0.4 клетки × ~400 связей у клетки ≈ 160; 4096 (10 клеток сразу) не хватало при
+# вспышках EC (тысячи потерь за замер) — 32 768 (~80 клеток EC сразу).
+TM_CAPACITY = 32768
 
 # GC (стр. 125–186): сома 12 × 18 мкм, отсеки 83 мкм (дистальные 0.8, средние
 # 0.9, проксимальный 1.0 мкм), Cm 1 / 2.5 мкФ/см², gL 3e-5 / 1e-5 См/см², EL
@@ -210,7 +217,7 @@ class ChavlisDG:
 
         parts = []
 
-        def add(pre, tgt, delay, tr, td, alpha, g, chan, set_mode=False, euler=False):
+        def add(pre, tgt, delay, tr, td, alpha, g, chan, set_mode=False, euler=False, conn=None):
             # euler — синапсы, которые авторы считают обычным Эйлером: Synapses без implicit=True у Brian 1
             # (шумы BC, MC, HIPP — стр. 1152, 1174, 1196; уравнение с x·(1 − j) нелинейно → EulerUpdater);
             # остальные — implicit=True, экспоненциальный Эйлер.
@@ -219,7 +226,8 @@ class ChavlisDG:
             parts.append(dict(pre=pre, tgt=np.asarray(tgt, dtype=np.int64) * 3 + chan,
                               delay=np.broadcast_to(np.asarray(delay, dtype=np.int64), (k,)).copy(),
                               tr=np.full(k, tr), td=np.full(k, td), alpha=np.full(k, alpha),
-                              g=np.full(k, g), set_mode=np.full(k, set_mode), euler=np.full(k, euler)))
+                              g=np.full(k, g), set_mode=np.full(k, set_mode), euler=np.full(k, euler),
+                              conn=np.full(k, -1, dtype=np.int64) if conn is None else np.asarray(conn, np.int64)))
 
         def matrix(names):
             pre_l, post_l, idx = [], [], []
@@ -233,8 +241,16 @@ class ChavlisDG:
         # EC → GC, 12 дистальных (стр. 509–797): AMPA 0.8066 нС (τ 0.1/2.5), NMDA ×1.08 (0.33/50, α 2), 3 мс.
         pp, qq, k = matrix([f"syn_eg{i + 1}.txt" for i in range(12)])
         tg = qq * GC_COMP + np.array(geo["distal"])[k]
-        add(pp + off["ec"], tg, steps(3.0), 0.1, 2.5, 1.0, 0.8066, AMPA)
-        add(pp + off["ec"], tg, steps(3.0), 0.33, 50.0, 2.0, 0.8066 * 1.08, NMDA)
+        # Синапс Madar/Bird (net["ec_tm"], cfg.dg_ec_tm): у связи EC → GC свои X, U — одни на AMPA и NMDA (выброс
+        # везикул пресинаптический); иначе прежний синапс авторов.
+        self.tm = bool(net.get("ec_tm", False))
+        conn = np.arange(len(pp)) if self.tm else None
+        add(pp + off["ec"], tg, steps(3.0), 0.1, 2.5, 1.0, 0.8066, AMPA, conn=conn)
+        add(pp + off["ec"], tg, steps(3.0), 0.33, 50.0, 2.0, 0.8066 * 1.08, NMDA, conn=conn)
+        if self.tm:
+            self.tm_pre = torch.as_tensor(pp + off["ec"], device=device)
+            self.tm_delay = torch.full((len(pp),), steps(3.0), dtype=torch.long, device=device)
+            self.n_conn = len(pp)
         # MC → GC, 3 проксимальных (стр. 881–943): 0.1066 нС, NMDA ×1.08, 3 мс.
         pp, qq, k = matrix([f"syn_mg{i + 1}.txt" for i in range(3)])
         tg = qq * GC_COMP + np.array(geo["proximal"])[k]
@@ -311,7 +327,8 @@ class ChavlisDG:
         # группу), к мишеням — через grp. grouped = False — прежний счёт на каждый синапс (сверка).
         key = np.stack([cat("pre").numpy(), cat("delay").numpy(), cat("tr").numpy().view(np.int64),
                         cat("td").numpy().view(np.int64), cat("alpha").numpy().view(np.int64),
-                        cat("set_mode").numpy().astype(np.int64), cat("euler").numpy().astype(np.int64)], 1)
+                        cat("set_mode").numpy().astype(np.int64), cat("euler").numpy().astype(np.int64),
+                        cat("conn").numpy()], 1)
         uniq, first, grp = np.unique(key, axis=0, return_index=True, return_inverse=True)
         first_t = torch.as_tensor(first, device=device)
         self.grp = torch.as_tensor(grp.reshape(-1), device=device)
@@ -321,6 +338,7 @@ class ChavlisDG:
         self.g_set = self.set_mode[first_t]
         self.euler, self.g_euler = euler, euler[first_t]
         self.g_decay_r, self.g_inv_td, self.g_alpha = self.decay_r[first_t], self.inv_td[first_t], self.alpha[first_t]
+        self.g_conn = torch.as_tensor(cat("conn").numpy()[first], device=device)
         self.grouped = True
         self.dropped = torch.zeros(1, device=device)
 
@@ -346,17 +364,26 @@ class ChavlisDG:
         self.hist = torch.zeros(HIST, self.n_pre, dtype=torch.bool, device=self.device)
         self.tick = torch.zeros(1, dtype=torch.long, device=self.device)
         self.v = torch.cat([self.v_gc[:, 0], self.v_int])
+        if self.tm:
+            # X — доля готовых везикул, U — вероятность выброса (Madar 2019: X(0) = 1, U(0) = 0); место n_conn — пустое.
+            self.tm_X = torch.ones(self.n_conn + 1, **f)
+            self.tm_U = torch.zeros(self.n_conn + 1, **f)
 
     STATE = ("v_gc", "i_ahp", "ref_gc", "v_int", "w_int", "ref_int", "s", "r", "hist", "tick", "v")
 
+    def state_keys(self) -> tuple:
+        return self.STATE + (("tm_X", "tm_U") if self.tm else ())
+
     def state_dict(self) -> dict:
-        out = {k: getattr(self, k).clone() for k in self.STATE}
+        out = {k: getattr(self, k).clone() for k in self.state_keys()}
         if self.grouped:                       # формат файла — на синапс, как раньше
             out["s"], out["r"] = self.s[self.grp], self.r[self.grp]
         return out
 
     def load_state_dict(self, state: dict) -> None:
-        for k in self.STATE:
+        for k in self.state_keys():
+            if k not in state:
+                continue                      # кэш без синапса Madar/Bird — его X, U с начала
             x = state[k]
             if k in ("s", "r") and self.grouped:
                 x = x[self.first]
@@ -435,9 +462,39 @@ class ChavlisDG:
         self.s.copy_(torch.where(euler, s_eu, s_inf + (self.s - s_inf) * torch.exp(-a * dt)))
         r = self.r * decay_r
         arrived = self.hist.view(-1).index_select(0, ((self.tick - delay) % HIST) * self.n_pre + pre)
-        self.r.copy_(torch.where(arrived & set_mode, self.g.new_ones(()), r + arrived.to(self.dtype)))
+        inc = arrived.to(self.dtype)
+        if self.tm and self.grouped:
+            inc = torch.where(self.g_conn >= 0, self._tm_release().index_select(0, self.g_conn.clamp(min=0)), inc)
+        self.r.copy_(torch.where(arrived & set_mode, self.g.new_ones(()), r + inc))
         self.tick.add_(1)
         return own
+
+    def _tm_release(self) -> torch.Tensor:
+        """
+        Синапс EC → GC по Madar, Ewell & Jones 2019 (https://doi.org/10.1038/s41598-019-41503-8, ур. 1–2; числа —
+        Bird, Cuntz & Jedlicka 2024, https://doi.org/10.1371/journal.pcbi.1010706): между спайками X → 1 с τ_rec,
+        U → 0 с τ_facil; спайк: U += U_SE(1 − U), выброс k ~ B(N, X·U), X −= U·X. Возвращает приход связи в долях
+        среднего первого ответа N·U_SE (сила — как у синапса авторов, меняется только динамика); [n_conn].
+        Связи с приходом — плотным списком TM_CAPACITY (сверх — dropped).
+        """
+
+        dt = SUB_DT
+        X, U = self.tm_X, self.tm_U
+        X.copy_(1.0 - (1.0 - X) * math.exp(-dt / TM_TREC))
+        U.mul_(math.exp(-dt / TM_TFACIL))
+        came = self.hist.view(-1).index_select(0, ((self.tick - self.tm_delay) % HIST) * self.n_pre + self.tm_pre)
+        idx = torch.nonzero_static(came, size=TM_CAPACITY, fill_value=self.n_conn).squeeze(1)
+        self.dropped.add_((came.sum() - TM_CAPACITY).clamp(min=0).to(self.dropped.dtype))
+        u = U.index_select(0, idx)
+        u = u + TM_USE * (1.0 - u)
+        x = X.index_select(0, idx)
+        k = (torch.rand(len(idx), TM_N, device=self.device, dtype=self.dtype) < (x * u)[:, None]).sum(1)
+        real = idx < self.n_conn
+        X.index_copy_(0, idx, torch.where(real, x - u * x, x))
+        U.index_copy_(0, idx, torch.where(real, u, U.index_select(0, idx)))
+        out = torch.zeros(self.n_conn + 1, device=self.device, dtype=self.dtype)
+        out.index_copy_(0, idx, torch.where(real, k.to(self.dtype) / (TM_N * TM_USE), 0.0))
+        return out[: self.n_conn]
 
     def noise(self) -> torch.Tensor:
         """Спайки шумовых источников авторов за подшаг (пуассон)."""

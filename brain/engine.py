@@ -3095,6 +3095,7 @@ class SpikingBrain:
                         extra = torch.randint(0, ec.size, (len(pick), pool - 1), generator=self.generator,
                                               device=self.generator.device).to(self.device)
                         pick = torch.cat([pick[:, None], extra], 1)
+                net = dict(net, ec_tm=bool(self.cfg.dg_ec_tm))
                 c = ChavlisDG(net, area, self.cfg.dt_ms, self.device, self.generator, pick + ec.start)
             elif net.get("model") == "lindahl":
                 # Префронтальная петля BG Lindahl 2016 (brain/bg_pfc.py): вход — спайки клеток

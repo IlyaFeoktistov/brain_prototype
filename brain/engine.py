@@ -3097,6 +3097,18 @@ class SpikingBrain:
                         pick = torch.cat([pick[:, None], extra], 1)
                 net = dict(net, ec_tm=bool(self.cfg.dg_ec_tm))
                 c = ChavlisDG(net, area, self.cfg.dt_ms, self.device, self.generator, pick + ec.start)
+            elif net.get("model") == "samarth":
+                # Периринальная кора Samarth 2017 (brain/prc_samarth.py): 201 волокно авторов — случайные клетки
+                # коры мозга (net["cortex"]: зоны и слои).
+                from brain.prc_samarth import NSEG, PRCZone
+
+                pool = [self.areas[a].layers[L]["E"] for a in net["cortex"]["areas"] if a in self.areas
+                        for L in net["cortex"]["layers"]]
+                cortex = torch.cat([torch.arange(p.start, p.start + p.size) for p in pool])
+                pick = torch.randperm(len(cortex), generator=self.generator, device=self.generator.device)[:NSEG]
+                cortex = torch.sort(cortex[pick.cpu()]).values.to(self.device)
+                c = PRCZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex,
+                            fp32=self.cfg.circuit_fp32, compile_=self.cfg.compile_step)
             elif net.get("model") == "lindahl":
                 # Префронтальная петля BG Lindahl 2016 (brain/bg_pfc.py): вход — спайки клеток
                 # коры (net["cortex"]) на попугаи входов авторов.

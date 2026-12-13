@@ -5,7 +5,7 @@
 
 drop=src:dst — без пути src → dst (проверка подозреваемого). cache= — сохранить адаптированный мозг.
 
-    PYTHONPATH=tools:. .venv/bin/python tools/hippo_rest_adapt.py [seed=1] [drop=bg_pfc:md] [adapt=30] [t=20000]
+    PYTHONPATH=tools:. .venv/bin/python tools/hippo_rest_adapt.py [seed=1] [drop=bg_pfc:md] [adapt=30] [t=20000] [prc=1]
 """
 
 from __future__ import annotations
@@ -59,6 +59,10 @@ def main(o: dict) -> None:
         # mf_local=имя1,имя2 — связи колонки с недостающими входами по месту (cfg.mf_local).
         cfg.mf_local = tuple(o["mf_local"].split(","))
         print(f"по месту: {cfg.mf_local}", flush=True)
+    if o.get("prc") == "1":
+        # Периринальная кора Samarth 2017 между ассоциативной и EC (cfg.prc_zone).
+        cfg.prc_zone = True
+        print("зона PRC (Samarth 2017): ассоциативная L2/3 → PRC → EC", flush=True)
     mind = Mind(cfg)
     mind.cfg.autosave = False
     b = mind.brain
@@ -88,6 +92,11 @@ def main(o: dict) -> None:
            "md": b.areas["md"].E.slice, "entorhinal": b.areas["entorhinal"].E.slice,
            "dentate": b.areas["dentate"].E.slice,
            "ca3": slice(b.areas["ca3"].E.start, b.areas["ca3"].E.start + c.npc)}
+    if "perirhinal" in b.areas:
+        prc = b.areas["perirhinal"]
+        sel["prc_rs"] = prc.E.slice
+        sel["prc_pv"] = slice(prc.I.start, prc.I.start + 60)
+        sel["prc_som"] = slice(prc.I.start + 60, prc.I.start + prc.I.size)
     T = float(o.get("t", 20000))
     rows = []
     for _ in range(int(T / BIN)):

@@ -1,0 +1,13 @@
+{
+  "model": "samarth",
+  "paper": "Samarth, Ball, Unal, Paré & Nair 2017, Brain Struct Funct 222:183, https://doi.org/10.1007/s00429-016-1210-4 (крыса, поле 36)",
+  "source": "github.com/cyneuro/Amygdala, theta_network/code_archive/source_material/Paired (коммит cbe1a0e): сохранённая сеть netsheet, connsheet, affconns — копия в cortex/prc_samarth",
+  "note": "Клетки, синапсы, пластичность — brain/prc_samarth.py (числа — код авторов, docs/PRC_TRANSFER.md). Входных волокон коры у авторов 201 — столько клеток коры мозга идёт в сеть, по affconns авторов. Вход PRC у макаки — TE/TEO 62% (Suzuki & Amaral 1994, J Comp Neurol 350:497), клетки начала — слой III (Suzuki & Amaral 1994, https://doi.org/10.1523/JNEUROSCI.14-03-01856.1994).",
+  "cortex": {"areas": ["association"], "layers": ["L23"]},
+  "principal": "RS",
+  "groups": {
+    "RS": {"cells": 400, "excitatory": true},
+    "PV": {"cells": 60, "excitatory": false},
+    "SOM": {"cells": 60, "excitatory": false}
+  }
+}

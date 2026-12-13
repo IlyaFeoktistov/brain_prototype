@@ -160,6 +160,8 @@ NUCLEI = {
 # Сети CA3 и зубчатой (brain/circuit.py) — файлы в data/.
 CA3_CIRCUIT = "hippocampus/ca3_kopsick.json"
 DG_CIRCUIT = "hippocampus/dg_chavlis.json"
+# Периринальная кора Samarth 2017 (brain/prc_samarth.py; cfg.prc_zone).
+PRC_CIRCUIT = "cortex/prc_samarth.json"
 # Префронтальная петля BG (brain/bg_pfc.py): SNr авторов и прочих клеток сети (Lindahl 2016, сеть 10 000).
 BG_PFC_CIRCUIT = "basal_ganglia/bg_pfc.json"
 BG_PFC_CELLS = (94, 9906)
@@ -215,6 +217,12 @@ def areas(cfg) -> list[AreaSpec]:
         _nucleus("gpi", "бледный шар, внутренний (GPi)", 0.003),
         _nucleus("thalamus", "таламус VA/VLa (вход GPi) → премоторная кора", 0.005),
         # ---- гиппокамп (клеток — HIPPOCAMPUS_CELLS) ----
+        # Периринальная кора (поле 36) — сеть Samarth et al. 2017 целиком (КРЫСА, https://doi.org/10.1007/s00429-016-1210-4;
+        # код авторов github.com/cyneuro/Amygdala; brain/prc_samarth.py): 400 RS с дендритами, Ca-пластичность
+        # NMDA/mGluR, 60 PV, 60 SOM, вход — 201 клетка L2/3 ассоциативной коры. Сверена со своим кодом в NEURON
+        # (те же клетки, ±0.05 мс). Только при cfg.prc_zone.
+        *([AreaSpec("perirhinal", "периринальная кора (поле 36)", cells=400, circuit=PRC_CIRCUIT,
+                    local_inhibitory=_circuit_inhibitory(PRC_CIRCUIT))] if cfg.prc_zone else []),
         _nucleus("entorhinal", "энторинальная кора (вход гиппокампа)", cells=HIPPOCAMPUS_CELLS["entorhinal"]),
         # Зубчатая — сеть Chavlis, Petrantonakis & Poirazi 2017 целиком (КРЫСА,
         # https://doi.org/10.1002/hipo.22675; ModelDB 206372; brain/dg_chavlis.py):
@@ -630,7 +638,11 @@ def pathways(cfg) -> list[PathwaySpec]:
         # 100 построено, 900 — среднее поле (одна прибавка от общей частоты коры, код слова не виден). Все 1000
         # построены — ответа CA3 на слово нет, но слово изредка поджигает общую вспышку CA3 (CHAT_PLAN шаг 5 (в),
         # циклы 8–9) — не внесено.
-        _path("association", "entorhinal", 100, 0.15, "ff_l3", k_data=1000, topographic=1.5),
+        *([] if cfg.prc_zone else [_path("association", "entorhinal", 100, 0.15, "ff_l3", k_data=1000, topographic=1.5)]),
+        # cfg.prc_zone: вход EC — из периринальной (слой III PRC → EC I–III, Suzuki & Amaral 1994, выше), числа —
+        # прежнего пути (100 построено, 1000 по 0.15 мВ) [сверить: входов PRC на клетку EC у приматов не найдено];
+        # недостающие 900 — по частоте PRC из RATES_HZ (нет — 1 Гц по умолчанию, ISSUES).
+        *([_path("perirhinal", "entorhinal", 100, 0.15, k_data=1000)] if cfg.prc_zone else []),
         # ПФК → EC снят: чисел по данным нет, 46 → EC у макаки очень редкий (Insausti & Amaral 2008; ISSUES 36), а путь
         # 50 построено / 500 по 0.15 мВ поднимал всю EC на любое слово (+1.0 мВ, CHAT_PLAN шаг 5 (в), цикл 18): без него
         # код слова в EC чище (свой / чужой ×1.43 → ×1.53), гиппокамп без вспышек. Было:

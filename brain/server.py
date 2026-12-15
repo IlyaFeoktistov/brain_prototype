@@ -77,6 +77,79 @@ SYSTEMS = (
 )
 
 
+class Murmur:
+    """
+    «Бормотание» — прибор, не выход мозга (ISSUES 58: речевого выхода у мозга пока нет; заменить на речевую моторную
+    кору с выбором слова петлёй ПФК — BG — таламус). Как электрод у человека, читающий клетки понятий (Quiroga et
+    al. 2005, https://doi.org/10.1038/nature03687): когда слово звучит в чате, прибор запоминает CELLS самых
+    избирательных к нему клеток L2/3 E ассоциативной коры (прибавка к тишине на это слово минус средняя прибавка на
+    другие услышанные — как отбор клеток понятий по ответу); в тишине смотрит, какая доля этих клеток выстрелила за
+    окно, и сравнивает с фоном того же слова (скользящие среднее и разброс, τ BASE_MS). Выше фона на Z_SAID разбросов —
+    слово «на уме», печатается в «Мысли». На мозг прибор не действует. Знает только услышанные слова; отпечатки — в
+    памяти сервера (после перезапуска слова надо сказать снова).
+    По месту (плитка порта) читать нельзя: в L4 слово на своей плитке, но в L2/3 расходится пятном шире плитки
+    (σ связей ~125 мкм против плитки ~75 мкм) и слабо — пятно на слово +2 разброса (tools/murmur_check.py, 2026-12-15).
+    """
+
+    BASE_MS = 10_000.0     # память фона слова: 10 с — дольше любого слова, короче смены состояния (сон)
+    Z_SAID = 4.0           # выше фона на 4 разброса — подбор под редкий ложный выход [подобрано, ISSUES 58]
+    CELLS = 40             # клеток на слово, как у считывания порта слов (ISSUES 31) [подобрано]
+
+    def __init__(self, brain, vocab: list[str]):
+        self.vocab = vocab
+        sensor = next(x for x in brain.sensors if x.name == "words")
+        pop = brain.areas[sensor.area].layers["L23"]["E"]
+        self.cells = slice(pop.start, pop.start + pop.size)
+        self.device = brain.device
+        self.gains: dict[int, torch.Tensor] = {}          # слово → средняя прибавка клеток L2/3 E к тишине
+        self.pick: dict[int, torch.Tensor] = {}           # слово → его CELLS клеток (номера внутри L2/3)
+        self.mean: dict[int, float] = {}
+        self.var: dict[int, float] = {}
+        self.lived: dict[int, float] = {}
+
+    def name(self, w: int) -> str:
+        return self.vocab[w] if w < len(self.vocab) else f"слово {w + 1}"
+
+    def learn(self, w: int, gain: torch.Tensor) -> None:
+        """Слово w прозвучало: прибавка клеток L2/3 E к тишине — средняя по услышанному (WordsLife.reply)."""
+
+        self.gains[w] = gain.to(self.device)
+        for v, g in self.gains.items():
+            others = [x for u, x in self.gains.items() if u != v]
+            sel = g - torch.stack(others).mean(0) if others else g
+            self.pick[v] = sel.topk(min(self.CELLS, sel.numel())).indices
+            self.mean.setdefault(v, 0.0)
+            self.var.setdefault(v, 0.0)
+            self.lived.setdefault(v, 0.0)
+
+    def read(self, rates: torch.Tensor, ms: float):
+        """Окно жизни: (слово, выбор — топ-4 [слово, доля его клеток], z) или None."""
+
+        if not self.pick:
+            return None
+        fired = (rates[self.cells] * ms / 1000.0 >= 1.0).float()
+        a = min(1.0, ms / self.BASE_MS)
+        share, z = {}, {}
+        for w, idx in self.pick.items():
+            x = float(fired[idx].mean())
+            share[w] = x
+            if self.lived[w] >= 3 * self.BASE_MS / 10:
+                z[w] = (x - self.mean[w]) / max(self.var[w], 1e-6) ** 0.5
+            # Фон — только по окнам без слова «на уме»: иначе сами события раздувают разброс.
+            if w not in z or z[w] < self.Z_SAID:
+                d = x - self.mean[w]
+                self.mean[w] += a * d
+                self.var[w] = (1 - a) * (self.var[w] + a * d * d)
+            self.lived[w] += ms
+        if not z:
+            return None
+        best = max(z, key=z.get)
+        if z[best] < self.Z_SAID:
+            return None
+        top = sorted(share, key=share.get, reverse=True)[:4]
+        return self.name(best), [[self.name(w), round(share[w], 3)] for w in top], round(z[best], 1)
+
+
 class WordsLife:
     """
     Жизнь мозга без глаза (cfg.organs без "eye", словесный мозг): окно за
@@ -123,10 +196,16 @@ class WordsLife:
             else:
                 cells = a.E.slice
             self.zones.append((title, cells))
+        self.on_murmur = None
+        self.murmur = Murmur(self.brain, self.vocab) if self.port is not None else None
 
     def live(self, ms: float) -> str:
         sensory = self.port.hear(None, ms) if self.port is not None else None
-        self.brain.observe(ms, sensory)
+        rates = self.brain.observe(ms, sensory)
+        if self.murmur is not None:
+            said = self.murmur.read(rates, ms)
+            if said is not None and self.on_murmur is not None:
+                self.on_murmur(*said)
         return ""
 
     def _word(self, word: str) -> int:
@@ -174,6 +253,8 @@ class WordsLife:
                     guess = "  (узнавание — когда зона слышала хотя бы 2 слова)"
                 old, n = book.get(w, (torch.zeros_like(gain), 0))
                 book[w] = ((old * n + gain) / (n + 1), n + 1)
+                if title == "кора L2/3" and self.murmur is not None:
+                    self.murmur.learn(w, book[w][0])
                 out.append(f"  {title:9s} {r0:5.2f} → {r1:5.2f} Гц{guess}")
         if len(text.split()) > self.MAX_WORDS:
             out.append(f"(прозвучали первые {self.MAX_WORDS} слов)")
@@ -279,6 +360,12 @@ class BrainHost:
         self.emit({"type": "press", "t": self.mind.brain.time_ms, "char": char, "reply": s.replying, "choices": choices})
         self._fixation(s.gaze, typed=char)
         self.screen()
+
+    def _murmur(self, word: str, choices: list, z: float) -> None:
+        """Бормотание словесного мозга (WordsLife.murmur): слово «на уме» в тишине — в «Мысли», как нажатие руки."""
+
+        self.emit({"type": "press", "t": self.mind.brain.time_ms, "char": word, "reply": False, "choices": choices,
+                   "z": z})
 
     def _saccade(self, before: float, gaze: float) -> None:
         self._fixation(before)
@@ -430,6 +517,7 @@ class BrainHost:
             # Мозг без глаза (словесный): живёт, слушая тишину порта слов;
             # экрана мира, руки и уроков у него нет.
             self.session = WordsLife(self.mind)
+            self.session.on_murmur = self._murmur
             self.sight = None
             self.teacher = None
         else:

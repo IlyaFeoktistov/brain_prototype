@@ -140,6 +140,8 @@ export interface Press {
   char: string;
   reply: boolean;
   choices: [string, number][];
+  // Словесный мозг: слово «на уме» (прибор Murmur) — насколько плитка выше своего фона, в разбросах.
+  z?: number;
 }
 
 // Глаз и рука (brain/view.py), ~5 Гц: картинки rows × cols по строкам.

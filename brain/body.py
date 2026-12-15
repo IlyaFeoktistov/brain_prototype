@@ -111,13 +111,13 @@ class Words:
         self.cfg, self.offset, self.size, self.n, self.device = cfg, offset, size, n_receptors, device
         self.per = size // cfg.words_count
 
-    def hear(self, word: int | None, ms: float) -> torch.Tensor:
-        """Растр всех рецепторов мозга на ms: звучит word (None — тишина)."""
+    def hear(self, word: int | list[int] | None, ms: float) -> torch.Tensor:
+        """Растр всех рецепторов мозга на ms: звучит word (список — несколько слов разом; None — тишина)."""
 
         steps = int(round(ms / self.cfg.dt_ms))
         out = torch.zeros(steps, self.n, device=self.device)
-        if word is not None:
-            a = self.offset + word * self.per
+        for w in ([] if word is None else word if isinstance(word, (list, tuple)) else [word]):
+            a = self.offset + w * self.per
             p = self.cfg.words_hz * self.cfg.dt_ms / 1000.0
             out[:, a: a + self.per] = (torch.rand(steps, self.per, device=self.device) < p).float()
         return out

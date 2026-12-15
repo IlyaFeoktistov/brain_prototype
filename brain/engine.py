@@ -425,6 +425,9 @@ class SpikingBrain:
         self._init_background()
         self._init_state()
         self._init_circuits()
+        # Выход сетей зон прямо в клетки мозга (у кого есть drive(): память пар) — вход следующего шага.
+        self.circuit_drive = (torch.zeros(self.decay_m.numel(), device=self.device)
+                              if any(hasattr(c, "drive") for c in self.circuits.values()) else None)
 
         self.sensory_spikes = torch.zeros(
             self.n_receptors, device=self.device
@@ -3110,6 +3113,12 @@ class SpikingBrain:
                 cortex = cortex[pick.cpu()].to(self.device)
                 c = PRCZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex,
                             fp32=self.cfg.circuit_fp32, compile_=self.cfg.compile_step, axons=self.cfg.prc_axons)
+            elif net.get("model") == "lkd2014":
+                # Память пар — упрощение (brain/lkd_memory.py, ISSUES 61): вход — клетки L4 плиток слов, выход — L2/3.
+                from brain.lkd_memory import LKDZone, word_tiles
+
+                c = LKDZone(area, self.cfg.dt_ms, self.device, self.generator, word_tiles(self, "L4"),
+                            word_tiles(self, "L23"), self.decay_m, self.cfg.seed)
             elif net.get("model") == "lindahl":
                 # Префронтальная петля BG Lindahl 2016 (brain/bg_pfc.py): вход — спайки клеток
                 # коры (net["cortex"]) на попугаи входов авторов.
@@ -3740,6 +3749,9 @@ class SpikingBrain:
         t_current = torch.where(t_open, cfg.t_gt_ratio * self.t_h * (cfg.t_et_mv - self.v), 0.0)
         # Вход клетки от мозга (пути, вещества, часы, толчок, T-ток), мВ.
         inputs = synaptic + modulated + self.clock_mv + self.kick_current * (self.kick_left > 0) + t_current
+        if self.circuit_drive is not None:
+            # Выход сетей зон прямо в клетки мозга (память пар → L2/3 плиток слов), посчитанный на прошлом шаге.
+            inputs = inputs + self.circuit_drive
         dv = (cfg.v_rest - self.v + exp_term - self.adapt + inputs + self.bias) * self.decay_m
         # Ворота h: ниже V_h восстанавливаются (τ+) до равновесия h∞(V), выше —
         # закрываются (τ−).
@@ -3761,6 +3773,8 @@ class SpikingBrain:
             c_v, c_fired = c.step(inputs[cells], self.spikes[cells] > 0, self.spikes)
             v[cells] = c_v
             fired[cells] = c_fired
+        if self.circuit_drive is not None:
+            self.circuit_drive.copy_(sum(c.drive() for c in self.circuits.values() if hasattr(c, "drive")))
 
         if self.clamp_on:
             now = self.clamp_now if self.clamp_p is None else torch.rand(self.n_slots, device=self.device) < self.clamp_p

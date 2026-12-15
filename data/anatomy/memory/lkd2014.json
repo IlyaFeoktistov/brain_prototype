@@ -1,0 +1,8 @@
+{
+  "model": "lkd2014",
+  "paper": "Litwin-Kumar & Doiron 2014, Nat Commun 5:5319, https://doi.org/10.1038/ncomms6319",
+  "source": "lk.zuckermaninstitute.columbia.edu, litwin-kumar_doiron_formation_2014 (sim.jl)",
+  "note": "Упрощение (cfg.pair_memory): память пар вместо гиппокампа — brain/lkd_memory.py, ISSUES 61",
+  "principal": "E",
+  "groups": {"E": {"cells": 4000}, "I": {"cells": 1000}}
+}

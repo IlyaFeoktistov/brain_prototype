@@ -162,6 +162,8 @@ CA3_CIRCUIT = "hippocampus/ca3_kopsick.json"
 DG_CIRCUIT = "hippocampus/dg_chavlis.json"
 # Периринальная кора Samarth 2017 (brain/prc_samarth.py; cfg.prc_zone).
 PRC_CIRCUIT = "cortex/prc_samarth.json"
+# Память пар — упрощение (brain/lkd_memory.py; cfg.pair_memory).
+PAIR_MEMORY_CIRCUIT = "memory/lkd2014.json"
 # Префронтальная петля BG (brain/bg_pfc.py): SNr авторов и прочих клеток сети (Lindahl 2016, сеть 10 000).
 BG_PFC_CIRCUIT = "basal_ganglia/bg_pfc.json"
 BG_PFC_CELLS = (94, 9906)
@@ -223,6 +225,12 @@ def areas(cfg) -> list[AreaSpec]:
         # (те же клетки, ±0.05 мс). Только при cfg.prc_zone.
         *([AreaSpec("perirhinal", "периринальная кора (поле 36)", cells=400, circuit=PRC_CIRCUIT,
                     local_inhibitory=_circuit_inhibitory(PRC_CIRCUIT))] if cfg.prc_zone else []),
+        # Память пар — УПРОЩЕНИЕ вместо гиппокампа (ISSUES 61): сеть ансамблей Litwin-Kumar & Doiron 2014
+        # (https://doi.org/10.1038/ncomms6319), стык — плитки слов ассоциативной коры (brain/lkd_memory.py). Только при
+        # cfg.pair_memory и порте слов.
+        *([AreaSpec("pair_memory", "память пар (упрощение: ансамбли Litwin-Kumar & Doiron 2014)", cells=4000,
+                    circuit=PAIR_MEMORY_CIRCUIT, local_inhibitory=_circuit_inhibitory(PAIR_MEMORY_CIRCUIT))]
+          if cfg.pair_memory and "words" in cfg.organs else []),
         _nucleus("entorhinal", "энторинальная кора (вход гиппокампа)", cells=HIPPOCAMPUS_CELLS["entorhinal"]),
         # Зубчатая — сеть Chavlis, Petrantonakis & Poirazi 2017 целиком (КРЫСА,
         # https://doi.org/10.1002/hipo.22675; ModelDB 206372; brain/dg_chavlis.py):

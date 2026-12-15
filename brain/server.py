@@ -165,6 +165,7 @@ class WordsLife:
     """
 
     ON_MS, READ_MS, OFF_MS, REST_MS = 200.0, 300.0, 600.0, 300.0
+    ANSWER_MS, ANSWER_WIN = 1500.0, 100.0   # тишина после реплики, в которой ловится ответ, и окно прибора
     MAX_WORDS = 8           # слов за реплику: каждое ~0.9 с модели (~8 с на карте)
     ZONES = (("кора L4", "association", "L4"), ("кора L2/3", "association", "L23"), ("EC", "entorhinal", None),
              ("DG", "dentate", None), ("CA3", "ca3", None), ("CA1", "ca1", None))
@@ -258,6 +259,18 @@ class WordsLife:
                 out.append(f"  {title:9s} {r0:5.2f} → {r1:5.2f} Гц{guess}")
         if len(text.split()) > self.MAX_WORDS:
             out.append(f"(прозвучали первые {self.MAX_WORDS} слов)")
+        if self.murmur is not None and getattr(self.mind.cfg, "murmur", True):
+            # Ответ: после реплики мозг ANSWER_MS живёт в тишине; слова, всплывшие выше своего фона (прибор
+            # Murmur — электрод, не речь, ISSUES 58), — ответ. С памятью пар (cfg.pair_memory) всплывает связанное.
+            said = []
+            t = 0.0
+            while t < self.ANSWER_MS:
+                r = self.brain.observe(self.ANSWER_WIN, self.port.hear(None, self.ANSWER_WIN))
+                got = self.murmur.read(r, self.ANSWER_WIN)
+                if got is not None and (not said or said[-1] != got[0]):
+                    said.append(got[0])
+                t += self.ANSWER_WIN
+            out.append("ответ (всплыло после реплики): " + (" ".join(said) if said else "— молчит"))
         return "\n".join(out)
 
 

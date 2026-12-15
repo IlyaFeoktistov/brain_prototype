@@ -3,7 +3,7 @@
 сеть BG Lindahl & Hellgren Kotaleski 2016 целиком (eNeuro, https://doi.org/10.1523/ENEURO.0156-16.2016;
 код авторов — github.com/mickelindahl/bgmodel 1.0.0; данные — крыса) на клетках зоны мозга bg_pfc.
 Сама сеть — brain/lindahl_net.py (тот же код, что у стенда tools/bg_lindahl.py, сверен с авторами:
-docs/PBWM_TRANSFER.md, б1); здесь — стык с мозгом.
+docs/transfer/PBWM_TRANSFER.md, б1); здесь — стык с мозгом.
 
 Зачем отдельная петля: у приматов BG — параллельные петли, у ПФК своя — ПФК → хвостатое → GPi/SNr → MD →
 ПФК (Alexander, DeLong & Strick 1986, https://doi.org/10.1146/annurev.ne.09.030186.002041, обзор

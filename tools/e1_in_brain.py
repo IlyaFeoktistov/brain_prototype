@@ -1,5 +1,5 @@
 """
-Шаг 4а (docs/CHAT_PLAN.md): блок E1 целиком (tools/e1_recall.py, без изменений
+Шаг 4а (docs/archive/CHAT_PLAN.md): блок E1 целиком (tools/e1_recall.py, без изменений
 внутри) в словесном мозге — слова E1 берёт из смысловой коры, ответ отдаёт в
 неё же; экзамен «повтори» видит только популяции слов коры.
 
@@ -59,7 +59,7 @@ class E1Net:
         self.dev = dev
         # Пачка B проб: у каждой своё состояние (все части E1 — по строке пачки), расписание
         # общее; условия по строкам — pos_to_bg [B, 1], s_enable [B], r_enable [B] (замер ворот).
-        # Вход стриатума записи (docs/PBWM_TRANSFER.md): "sum" — позиция + сумма всех
+        # Вход стриатума записи (docs/transfer/PBWM_TRANSFER.md): "sum" — позиция + сумма всех
         # слов (E1 как был); "task" — позиция + состояние задачи S «запоминаю» от
         # учителя (как CtrlInput S в sir2), окно ворот — фаза 0–300 мс каждого периода
         # записи (такт); "off" — контроль: S не включается никогда.
@@ -162,7 +162,7 @@ def build(seed: int, adapt: int, screen: int, cache: str | None = None):
     if len(vocab) != b.cfg.words_count:
         raise ValueError(f"словарь {len(vocab)} слов, а порт на {b.cfg.words_count}")
     # Кэш (cache=файл.pt): мозг после разгона, адаптации и скрининга — проверки ревизии
-    # (docs/CHAT_REVISION.md, п. 4) идут от одного и того же состояния.
+    # (docs/archive/CHAT_REVISION.md, п. 4) идут от одного и того же состояния.
     if cache and os.path.exists(cache):
         saved = torch.load(cache, map_location=b.device, weights_only=False)
         b.load_state_dict(saved["brain"])
@@ -187,7 +187,7 @@ def build(seed: int, adapt: int, screen: int, cache: str | None = None):
 
 
 def knockout(b, opts: dict) -> str:
-    """Проверки выключением (docs/CHAT_REVISION.md, п. 4) — на всё время экзамена E1.
+    """Проверки выключением (docs/archive/CHAT_REVISION.md, п. 4) — на всё время экзамена E1.
     plast=0 — пластичность мозга выключена; striatum=0 — стриатум мозга (D1, D2, FSI)
     зажат в молчание: петля motor + BG без входа стриатума; chem=0 — концентрации веществ
     заморожены на уровне после адаптации (вымывания нет, выброса нет)."""

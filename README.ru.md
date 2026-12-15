@@ -12,11 +12,13 @@
 чат-ассистент. **Пока он не разговаривает.** Ниже — честно: что уже
 работает, что нет и что вы увидите, если запустите.
 
-- [ROADMAP.md](ROADMAP.md) — цель, звенья до неё и что их держит.
-- [docs/DESIGN.md](docs/DESIGN.md) — решения и замеры;
-  [docs/SPAUN_TRANSFER.md](docs/SPAUN_TRANSFER.md) — текущая основная
-  линия; [docs/ISSUES.md](docs/ISSUES.md) — открытые находки и все
-  известные заглушки.
+- [ROADMAP.md](ROADMAP.md) — цель, принцип, этапы, где мы и что дальше.
+- [docs/MODEL.md](docs/MODEL.md) — описание модели для воспроизведения;
+  [docs/PARAMETERS.md](docs/PARAMETERS.md) — числа, источники и статус (собирается из кода);
+  [docs/VALIDATION.md](docs/VALIDATION.md) — опыты, сверка с данными, отрицательные результаты;
+  [docs/CONSCIOUSNESS_EXAM.md](docs/CONSCIOUSNESS_EXAM.md) — экзамен свойств;
+  [docs/ISSUES.md](docs/ISSUES.md) — открытые находки и все известные заглушки;
+  docs/transfer/ — перенос опубликованных моделей; docs/archive/ — прежние журналы.
 
 ## Состояние (2026-11-18)
 

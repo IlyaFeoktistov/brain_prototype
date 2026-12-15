@@ -1,5 +1,5 @@
 """
-Шаг 4а (docs/CHAT_PLAN.md, docs/PBWM_TRANSFER.md): что открывает ворота E1.
+Шаг 4а (docs/archive/CHAT_PLAN.md, docs/transfer/PBWM_TRANSFER.md): что открывает ворота E1.
 Сеть E1 отдельно (tools/e1_in_brain.E1Net, без мозга, CPU), вход слов — как
 от коры со схождением (пуассон: 364/с на слово в тишине, 909/с на своё слово
 200 мс — tools/word_drive.py, зерно 1), фраза «БД».

@@ -13,12 +13,13 @@ The long-term goal is a brain that learns from the world and talks like a
 chat assistant. **It does not talk yet.** Below is an honest list of what
 already works, what does not, and what you will see if you run it.
 
-- [ROADMAP.md](ROADMAP.md) — the goal, the links in the chain to it and
-  what blocks each one (in Russian).
-- [docs/DESIGN.md](docs/DESIGN.md) — decisions and measurements;
-  [docs/SPAUN_TRANSFER.md](docs/SPAUN_TRANSFER.md) — the current main line
-  of work; [docs/ISSUES.md](docs/ISSUES.md) — open problems and every
-  known stub (all in Russian).
+- [ROADMAP.md](ROADMAP.md) — goal, principle, stages, current state and next steps.
+- [docs/MODEL.md](docs/MODEL.md) — model description for reproduction;
+  [docs/PARAMETERS.md](docs/PARAMETERS.md) — parameters with sources and status (generated from code);
+  [docs/VALIDATION.md](docs/VALIDATION.md) — experiments, comparison with data, negative results;
+  [docs/CONSCIOUSNESS_EXAM.md](docs/CONSCIOUSNESS_EXAM.md) — the property exam;
+  [docs/ISSUES.md](docs/ISSUES.md) — open problems and every known stub;
+  docs/transfer/ — ports of published models; docs/archive/ — earlier logs (all in Russian).
 
 ## Status (2026-11-18)
 
@@ -75,7 +76,7 @@ already works, what does not, and what you will see if you run it.
   learned.
 - **Recalling a stored phrase in order ("repeat") works in only 3–4 of 8
   trials.** The cause has been found: the counter's reset weakens the
-  first position (docs/SPAUN_TRANSFER.md, step 5b).
+  first position (docs/transfer/SPAUN_TRANSFER.md, step 5b).
 - **Letters are not position-invariant.** The letter area loses a letter
   that moves ±3 px away from the fovea.
 - **Meaning is not learned.** Mapping a word to its meaning is at chance

@@ -6,7 +6,7 @@ createGroup, setNeuronParameters, connect, setSTP), репозиторий
 github.com/jkopsick/simulate_formation_and_retrieval, коммит 1989764
 (formation/project/ca3_full_net_lognormalI_09_05_23_assem_275). Числа не
 переписываются руками: разбор вызовов, чтобы перенос совпадал с кодом,
-на котором авторы получили устойчивый покой (docs/CA3_TRANSFER.md).
+на котором авторы получили устойчивый покой (docs/transfer/CA3_TRANSFER.md).
 
 Фоновый ток (lognormal μ, σ по типу × U(0, 1), потолок 10 000 пА) — из
 src/main_*.cpp того же каталога, покой (0–500 мс): PC 4.0/1.5 и т.д.

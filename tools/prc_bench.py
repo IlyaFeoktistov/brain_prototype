@@ -2,7 +2,7 @@
 Стенд PRC: сеть Samarth et al. 2017 (Brain Struct Funct 222:183, https://doi.org/10.1007/s00429-016-1210-4)
 на torch (GPU) — перенос кода авторов (github.com/cyneuro/Amygdala, theta_network/code_archive/
 source_material/Paired; копия — ~/.brain/samarth/code). Спецификация и расхождения статьи с кодом —
-docs/PRC_TRANSFER.md. Эталон — тот же код в NEURON (tools/prc_neuron_net.py).
+docs/transfer/PRC_TRANSFER.md. Эталон — тот же код в NEURON (tools/prc_neuron_net.py).
 
 Перенос повторяет численную схему NEURON 9 (fixed step, secondorder 0), как в сгенерированном nocmodl C:
   - шаг 0.01 мс: события с t ≤ t + dt/2 → NET_RECEIVE с точным временем события; токи при v (ионные —
@@ -99,8 +99,9 @@ def seg_of(xm):
 class PRC(PRCNet):
     STEPS_PER_GRAPH = 500
 
-    def __init__(self, dev="cuda", compile_=True, dtype=F64):
-        super().__init__(dev, dtype)
+    def __init__(self, dev="cuda", compile_=True, dtype=F64, background=False, bg_rs_hz=None, net=None):
+        super().__init__(dev, dtype, net=net, background=background, bg_rs_hz=bg_rs_hz)
+        self.stim = True
         self.cable = cable_unit_response(dev)
         self.in_buf = torch.zeros(self.STEPS_PER_GRAPH, NSEG, dtype=torch.bool, device=dev)
         self.rec_buf = torch.zeros(self.STEPS_PER_GRAPH, NCELL, dtype=torch.bool, device=dev)
@@ -133,7 +134,7 @@ class PRC(PRCNet):
         self._ensure()
         n_steps = int(round(tstop / DT))
         # вход коры: шаги переходов
-        pulses = [(t0 - shift, xm) for t0, xm in protocol(tstop + shift)]  # shift — только для отладки
+        pulses = [(t0 - shift, xm) for t0, xm in protocol(tstop + shift)] if self.stim else []  # shift — для отладки
         on = {}
         for t0, xm in pulses:
             k0 = int(round(t0 / DT))
@@ -241,7 +242,7 @@ class PRC(PRCNet):
         print("в пошаговом повторе поломки нет (разница графа и пошагового счёта)")
 
     def _state_names(self):
-        return list(self.STATE) + ["ring", "k"]
+        return list(self.STATE) + ["ring", "hist", "k"]
 
     def _snapshot(self):
         return {n: getattr(self, n).clone() for n in self._state_names()}
@@ -260,7 +261,22 @@ def main():
     out = args.get("out", f"runs/prc_bench_{int(tstop)}.npz")
     dev = args.get("device", "cuda")
     dtype = torch.float32 if args.get("fp32", "0") == "1" else F64
-    m = PRC(dev=dev, compile_=args.get("compile", "1") == "1", dtype=dtype)
+    # far=0 — без дальних RS → RS (|dx| > 1 мм), x2=0 — ток Newglu ×1 (диагностика синхронии)
+    net = None
+    if args.get("far", "1") == "0":
+        from brain.prc_samarth import load_net
+        net = load_net()
+        T, x = net["types"], net["x"]
+        rs = T == 1
+        far = rs[:, None] & rs[None, :] & (np.abs(x[:, None] - x[None, :]) > 1.0)
+        net["W"] = np.where(far, 0.0, net["W"])
+    # bg=1 — фон авторов «in vivo» (PRCNet background, опыты рис. 5); stim=0 — без протокола (покой)
+    m = PRC(dev=dev, compile_=args.get("compile", "1") == "1", dtype=dtype, background=args.get("bg", "0") == "1",
+            bg_rs_hz=float(args["bg_rs_hz"]) if "bg_rs_hz" in args else None, net=net)
+    if args.get("x2", "1") == "0":
+        m.glu_sum = 1.0
+    m.stim = args.get("stim", "1") == "1"
+    m.plastic = args.get("plastic", "1") == "1"   # plastic=0 — без правила весов (диагностика)
     m.use_graph = args.get("graph", "1") == "1"
     m.nancheck = args.get("nancheck", "0") == "1"
     st, si, vtr, wall = m.run(tstop, shift=float(args.get("shift", 0)))
@@ -269,7 +285,8 @@ def main():
     cells = si < NCELL
     for name, tp in (("RS", 1), ("PV", 3), ("SOM", 4)):
         mm = cells & (T[np.minimum(si, NCELL - 1)] == tp)
-        print(f"{name}: {mm.sum()} спайков, {len(np.unique(si[mm]))} клеток")
+        print(f"{name}: {mm.sum()} спайков, {len(np.unique(si[mm]))} клеток, "
+              f"{mm.sum() / (T == tp).sum() / tstop * 1000:.2f} Гц")
     print(f"кора: {(~cells).sum()} спайков, сегментов {len(np.unique(si[~cells]))}")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     np.savez_compressed(out, spk_t=st, spk_id=si, types=T, wall=wall)

@@ -2,7 +2,7 @@
 Периринальная кора (поле 36) по Samarth, Ball, Unal, Paré & Nair 2017 (Brain Struct Funct 222:183,
 https://doi.org/10.1007/s00429-016-1210-4; КРЫСА) — перенос кода авторов на torch: github.com/cyneuro/Amygdala,
 theta_network/code_archive/source_material/Paired (коммит cbe1a0e). Спецификация, расхождения статьи и кода —
-docs/PRC_TRANSFER.md. Сеть — сохранённые матрицы авторов (data/anatomy/cortex/prc_samarth: netsheet, connsheet,
+docs/transfer/PRC_TRANSFER.md. Сеть — сохранённые матрицы авторов (data/anatomy/cortex/prc_samarth: netsheet, connsheet,
 affconns), одно зерно: 400 RS (7 отсеков), 60 PV, 60 SOM (по 3 отсека), 201 входное волокно коры.
 
 Численная схема — как NEURON 9 (fixed step 0.01 мс, secondorder 0), как в сгенерированном nocmodl C:
@@ -94,8 +94,23 @@ def load_net(path=DATA):
 class PRCNet:
     """Сеть авторов: состояние на устройстве dev, тип чисел dtype (float64 — точно; float32 — ускорение)."""
 
-    def __init__(self, dev="cuda", dtype=F64, net=None):
+    def __init__(self, dev="cuda", dtype=F64, net=None, axons=1, background=False, bg_rs_hz=None):
+        # axons — аксонов в одном волокне авторов: волокно = сегмент кабеля стимуляции, его спайк — залп пучка
+        # аксонов. axons > 1 — у каждого аксона своя копия синапса волокна с весом и шагами пластичности /axons
+        # (Ca синапса от веса не зависит — Jnmda от g_n): при залпе всех аксонов сумма копий — прежний синапс.
+        # Вход [NSEG·axons], аксон a волокна s — номер s·axons + a. 1 — сеть авторов как есть.
+        # background — фон авторов «in vivo» (опыты рис. 5 статьи: «random uncorrelated synaptic inputs … so that
+        # they would fire at an average of ~0.6 Hz, as seen in vivo (Collins et al. 1999)»): в коде Paired
+        # закомментирован в template_PRC*.hoc — у каждой клетки NetStim (noise 0.5) → Exp2Syn(0.5) на соме,
+        # τ 4/10 мс, E 0 мВ; RS 0.25 Гц, вес 0.006 мкСм; PV 0.75 Гц, 0.008; SOM 0.5 Гц, 0.008 (BG_*).
         self.dev, self.ft = dev, dtype
+        self.background = bool(background)
+        # bg_rs_hz — частота событий фона RS вместо 0.25 Гц шаблона (вес тот же): числа шаблона дают RS 0 Гц (NEURON,
+        # tools/prc_neuron_bg.py), статья — ~0.6 Гц; авторы подстраивали фон частотой (SOM: «1000/0.5 //1000/0.75»)
+        if bg_rs_hz is not None:
+            self.BG = dict(PRCNet.BG, RS=(float(bg_rs_hz), PRCNet.BG["RS"][1]))
+        self.axons = int(axons)
+        self.n_in = NSEG * self.axons
         net = load_net() if net is None else net
         self.net = net
         T = net["types"]
@@ -150,7 +165,12 @@ class PRCNet:
         self._tables()
         self._synapses(net)
         self._state()
+        if self.background:
+            self._background()
         self.plastic = True                     # правило весов Ca NMDA/mGluR (S.3); у авторов — всегда
+        # NEURON у авторов суммирует NONSPECIFIC_CURRENT i, iampa, inmda (i = iampa + inmda) → ток Newglu ×2 (так в коде
+        # авторов, PRC_TRANSFER); 1.0 — только диагностика (стенд x2=0)
+        self.glu_sum = 2.0
         self.i_ext_r = self.i_ext_i = None      # ток в сому извне, нА (None — нет)
 
     # ------------------------------------------------------------ таблицы механизмов
@@ -259,11 +279,15 @@ class PRCNet:
                     rows.append(("NP", i, j, 1, w, D[i, j], 0, 0, 0))
                 elif tj == 4 and ti == 3:
                     rows.append(("GA", i, j, 0, w, D[i, j], 0, 0, 0))
+        A = self.axons
         for src, tg, w, d in zip(net["aff_src"], net["aff_tgt"], net["aff_w"], net["aff_d"]):
-            if T[tg] == 3:
-                rows.append(("NP", tg, src, 1, w, d, 0, 0, 0))
-            elif T[tg] == 1:
-                rows.append(("G", tg, src, 2, w, d, 2.0, 0.1, 0.5))
+            for a in range(A):
+                pre = NCELL + (src - NCELL) * A + a
+                if T[tg] == 3:
+                    rows.append(("NP", tg, pre, 1, w / A, d, 0, 0, 0))
+                elif T[tg] == 1:
+                    # L3 — при (w − initW), масштаб веса в нём уже есть; L1, L2 — абсолютные шаги → /A
+                    rows.append(("G", tg, pre, 2, w / A, d, 2.0 / A, 0.1 / A, 0.5))
         order = {"G": 0, "NP": 1, "GA": 2, "SR": 3}
         rows.sort(key=lambda r: order[r[0]])   # устойчивая: внутри группы — порядок создания
         g = np.array([order[r[0]] for r in rows])
@@ -285,6 +309,16 @@ class PRCNet:
         self.syn_dslot = torch.tensor(dslot, dtype=torch.long, device=dev)
         self.syn_doff = torch.tensor(d - dslot * DT, dtype=F64, device=dev)
         self.syn_pre_t = torch.tensor(self.syn_pre, dtype=torch.long, device=dev)
+        # События: синапсы от клеток — кольцо [S, синапсов от клеток] (запись при спайке пре); синапсы волокон — из
+        # истории входа [S, NSEG·axons] по своей задержке (у копий аксонов одна задержка — кольцо на каждую копию
+        # заняло бы S × 15 266 × axons: 1.2 ГБ при 35). Момент события тот же: вход шага k → синапс на шаге k + 1 + dslot.
+        aff = self.syn_pre >= NCELL
+        self.cell_syn = torch.tensor(np.where(~aff)[0], dtype=torch.long, device=dev)
+        self.aff_syn = torch.tensor(np.where(aff)[0], dtype=torch.long, device=dev)
+        self.cell_pre = self.syn_pre_t[self.cell_syn]
+        self.cell_dslot = self.syn_dslot[self.cell_syn]
+        self.aff_in = self.syn_pre_t[self.aff_syn] - NCELL
+        self.aff_dslot = self.syn_dslot[self.aff_syn]
         nG, nNP = self.n_g[0], self.n_g[1]
         self.L1 = t([r[6] for r in rows[:nG]])
         self.L2 = t([r[7] for r in rows[:nG]])
@@ -361,11 +395,38 @@ class PRCNet:
                                   torch.ones(nSR, dtype=torch.bool, device=dev)])
         # события
         nsyn = nGN + nGB
-        self.ring = torch.zeros(self.S, nsyn, dtype=torch.bool, device=dev)
-        self.syn_cols = torch.arange(nsyn, device=dev)
+        self.nsyn = nsyn
+        self.ring = torch.zeros(self.S, len(self.cell_syn), dtype=torch.bool, device=dev)
+        self.syn_cols = torch.arange(len(self.cell_syn), device=dev)
+        self.hist = torch.zeros(self.S, self.n_in, dtype=torch.bool, device=dev)
         self.k = torch.zeros((), dtype=torch.long, device=dev)
         self.flag_r = (self._v_soma1() > -10.0)
         self.flag_i = (self.v_i[:, 0] > 0.0)
+
+    BG = {"RS": (0.25, 0.006), "PV": (0.75, 0.008), "SOM": (0.5, 0.008)}   # Гц, мкСм — template_PRC*.hoc
+    BG_NOISE = 0.5
+
+    def _background(self):
+        """Фон авторов (закомментирован в template_PRC*.hoc): NetStim → Exp2Syn на соме каждой клетки. Порядок —
+        RS (nR), затем интернейроны (PV, SOM). NetStim с noise: интервал (1 − noise)·I + noise·I·Exp(1); первое
+        событие — noise·I·Exp(1) (start 0). Генератор — torch (у авторов MCellRan4 на клетку): совпадение по
+        статистике, не бит в бит."""
+        dev = self.dev
+        nP, nS = len(self.pv), len(self.som)
+        hz = np.concatenate([np.full(self.nR, self.BG["RS"][0]), np.full(nP, self.BG["PV"][0]),
+                             np.full(nS, self.BG["SOM"][0])])
+        w = np.concatenate([np.full(self.nR, self.BG["RS"][1]), np.full(nP, self.BG["PV"][1]),
+                            np.full(nS, self.BG["SOM"][1])])
+        self.bg_I = torch.tensor(1000.0 / hz, dtype=F64, device=dev)
+        self.bg_inc = torch.tensor(w * self._factor(4.0, 10.0), dtype=self.ft, device=dev)
+        self.bg_dec = torch.exp(-DT / torch.tensor([4.0, 10.0], dtype=self.ft, device=dev))
+        n = len(hz)
+        self.bg_A = torch.zeros(2, n, dtype=self.ft, device=dev)     # A (τ1), B (τ2); g = B − A
+        e = -torch.log(torch.rand(n, dtype=F64, device=dev).clamp(min=1e-300))
+        self.bg_next = self.BG_NOISE * self.bg_I * e
+        self.bg_node = torch.cat([torch.arange(self.nR, device=dev) * 7,           # сома RS — узел 0 из 7
+                                  7 * self.nR + torch.arange(self.nI, device=dev) * 3])   # сома интернейрона — 0 из 3
+        self.STATE = PRCNet.STATE + ("bg_A", "bg_next")
 
     def _v_soma1(self):
         a, b = self.r_v1w
@@ -401,7 +462,7 @@ class PRCNet:
 
     def substep(self, inp):
         """Шаг 0.01 мс с обновлением состояния на месте (адреса постоянны — для графа CUDA).
-        inp — «спайки» волокон коры [NSEG] bool в этом шаге; возврат — спайки клеток [NCELL] bool."""
+        inp — «спайки» аксонов волокон коры [NSEG·axons] bool в этом шаге; возврат — спайки клеток [NCELL] bool."""
         keep = {n: getattr(self, n) for n in self.STATE}
         out = self._step_body(inp)
         for n, buf in keep.items():
@@ -418,8 +479,10 @@ class PRCNet:
         nGN = self.nGN
         # 1) события (t_ev ≤ t + dt/2), NET_RECEIVE с точным временем
         slot = torch.remainder(k, self.S)
-        ev = self.ring.index_select(0, slot.view(1))[0]
+        ev = torch.zeros(self.nsyn, dtype=torch.bool, device=self.dev)
+        ev = ev.index_copy(0, self.cell_syn, self.ring.index_select(0, slot.view(1))[0])
         self.ring.index_fill_(0, slot.view(1), False)
+        ev = ev.index_copy(0, self.aff_syn, self.hist[torch.remainder(k - 1 - self.aff_dslot, self.S), self.aff_in])
         tev = t + self.syn_doff
         e1, te1 = ev[:nGN], tev[:nGN]
         # Newglu / NewgluNP
@@ -437,6 +500,13 @@ class PRCNet:
         self.s_D1 = torch.where(pl, D1 * 0.5, self.s_D1)
         self.s_D2 = torch.where(pl, D2 * 0.5, self.s_D2)
         self.s_tsyn = torch.where(e1, te1, self.s_tsyn)
+        if self.background:
+            # NetStim → Exp2Syn: событие с t ≤ t + dt/2 (NET_RECEIVE: A += w·factor, B += w·factor)
+            fire = self.bg_next <= t + DT / 2
+            self.bg_A = self.bg_A + fire.to(self.ft)[None, :] * self.bg_inc[None, :]
+            e = -torch.log(torch.rand_like(self.bg_next).clamp(min=1e-300))
+            step = (1 - self.BG_NOISE) * self.bg_I + self.BG_NOISE * self.bg_I * e
+            self.bg_next = torch.where(fire, self.bg_next + step, self.bg_next)
         # gabaDexp / gabaDexpSOMRS (U = 0 → D = 1)
         e2, te2 = ev[nGN:], tev[nGN:]
         w2 = self.syn_w0[nGN:]
@@ -489,9 +559,14 @@ class PRCNet:
         nN = vr.numel() + vi.numel()
         Isyn = torch.zeros(nN, dtype=self.ft, device=self.dev)
         Gsyn = torch.zeros(nN, dtype=self.ft, device=self.dev)
-        Isyn = Isyn.index_add(0, self.syn_node[:nGN], 2.0 * self.s_i)
+        Isyn = Isyn.index_add(0, self.syn_node[:nGN], self.glu_sum * self.s_i)
         Isyn = Isyn.index_add(0, self.syn_node[nGN:], ib)
         Gsyn = Gsyn.index_add(0, self.syn_node[nGN:], gA + gB)
+        if self.background:
+            # Exp2Syn на соме (узел 0), i = g·(v − 0), неявно (dI/dV = g, как BREAKPOINT в NEURON)
+            gbg = self.bg_A[1] - self.bg_A[0]
+            Isyn = Isyn.index_add(0, self.bg_node, gbg * v_flat[self.bg_node])
+            Gsyn = Gsyn.index_add(0, self.bg_node, gbg)
         nr = vr.numel()
         I_r = I_r + Isyn[:nr].view_as(vr)
         G_r = G_r + Gsyn[:nr].view_as(vr)
@@ -522,6 +597,8 @@ class PRCNet:
         self._syn_state(vr_n, vi_n, ical, tn)
         # GABA: затухание
         self.b_A = self.b_A * self.b_dec6[:, None]
+        if self.background:
+            self.bg_A = self.bg_A * self.bg_dec[:, None]
         vs = vr_n[:, 0]
         m, tm = self.a_minf(vs), self.a_taum(vs)
         self.a_m = ex(self.a_m, m, tm)
@@ -551,13 +628,14 @@ class PRCNet:
         sp_r = ar & ~self.flag_r
         sp_i = ai & ~self.flag_i
         self.flag_r, self.flag_i = ar, ai
-        spk = torch.zeros(NCELL + NSEG, dtype=torch.bool, device=self.dev)
+        spk = torch.zeros(NCELL + self.n_in, dtype=torch.bool, device=self.dev)
         spk[self.rs_t] = sp_r
         spk[self.int_t] = sp_i
         spk[NCELL:] = inp
-        mask = spk[self.syn_pre_t]
-        rows = torch.remainder(k + 1 + self.syn_dslot, self.S)
+        mask = spk[self.cell_pre]
+        rows = torch.remainder(k + 1 + self.cell_dslot, self.S)
         self.ring[rows, self.syn_cols] = self.ring[rows, self.syn_cols] | mask
+        self.hist.index_copy_(0, torch.remainder(k, self.S).view(1), inp.view(1, -1))
         self.k += 1
         return spk[:NCELL]
 
@@ -635,10 +713,10 @@ class PRCNet:
 
     # ------------------------------------------------------------ состояние
     def state_dict(self) -> dict:
-        return {n: getattr(self, n).clone() for n in self.STATE + ("ring", "k")}
+        return {n: getattr(self, n).clone() for n in self.STATE + ("ring", "hist", "k")}
 
     def load_state_dict(self, state: dict) -> None:
-        for n in self.STATE + ("ring", "k"):
+        for n in self.STATE + ("ring", "hist", "k"):
             if n in state:
                 getattr(self, n).copy_(state[n])
 
@@ -655,8 +733,8 @@ class PRCZone:
     номеров авторов. step(вход мВ, спайки зоны прошлого шага, все спайки мозга прошлого шага) → (v сом, спайки шага).
 
     Стык с мозгом:
-      - 201 входное волокно авторов — клетки коры мозга (net["cortex"]: зоны и слои), случайные; их спайки прошлого
-        шага мозга приходят на волокна в первом подшаге, дальше — affconns авторов (веса, задержки 2…21 мс);
+      - 201 входное волокно авторов (связи у 110) — по axons клеток коры мозга (net["cortex"]: зоны и слои), случайные, каждая —
+        аксон со своей копией синапсов волокна (PRCNet axons); их спайки прошлого шага мозга — в первом подшаге, дальше — affconns авторов (веса, задержки 2…21 мс);
       - выход — спайки RS (area.E, пути мозга PRC → EC);
       - вход мозга в мВ — ток в сому: мВ / R_in клетки в покое;
       - пластичность синапсов авторов — по пластичности мозга (follow_brain).
@@ -668,20 +746,27 @@ class PRCZone:
     follow_brain = True
 
     def __init__(self, net: dict, area, dt: float, device: torch.device, generator: torch.Generator,
-                 cortex_cells: torch.Tensor, fp32: bool = False, compile_: bool = True):
+                 cortex_cells: torch.Tensor, fp32: bool = False, compile_: bool = True, axons: int = 1):
         self.area, self.device, self.dt = area, device, dt
         self.substeps = max(1, round(dt / DT))
         if abs(self.substeps * DT - dt) > 1e-9:
             raise ValueError(f"PRC Samarth: шаг мозга {dt} мс не кратен шагу авторов {DT} мс")
         dtype = torch.float32 if fp32 else F64
-        self.net = m = PRCNet(device, dtype)
+        self.net = m = PRCNet(device, dtype, axons=axons)
         nR, nI = m.nR, m.nI
         if area.E.size != nR or area.I.size != nI or area.I.start != area.E.stop:
             raise ValueError(f"PRC Samarth: нужно {nR} RS и {nI} PV + SOM подряд, в зоне {area.E.size} и {area.I.size}")
         self.n = nR + nI
-        self.cortex = cortex_cells.to(device=device, dtype=torch.long)
-        if len(self.cortex) != NSEG:
-            raise ValueError(f"PRC Samarth: входных клеток коры {len(self.cortex)}, волокон у авторов {NSEG}")
+        # клетки коры — только аксонам волокон со связями (у авторов связи есть у 110 сегментов кабеля из 201);
+        # cortex_cells — перемешанный пул, берутся первые
+        used = np.unique(m.net["aff_src"]) - NCELL
+        slots = (used[:, None] * m.axons + np.arange(m.axons)[None, :]).reshape(-1)
+        if len(cortex_cells) < len(slots):
+            raise ValueError(f"PRC Samarth: клеток коры {len(cortex_cells)}, аксонов волокон со связями {len(slots)} "
+                             f"({len(used)} × {m.axons})")
+        self.cortex = cortex_cells[:len(slots)].to(device=device, dtype=torch.long)
+        self.slots = torch.tensor(slots, dtype=torch.long, device=device)
+        self.inp = torch.zeros(m.n_in, dtype=torch.bool, device=device)
         # порядок зоны: RS по номеру авторов, затем PV, затем SOM — тот же, что строки v_r и v_i
         self.order = torch.tensor(np.concatenate([m.rs, m.pv, m.som]), dtype=torch.long, device=device)
         g_in = np.concatenate([np.full(nR, 1.0 / R_IN_MOHM["RS"]), np.full(len(m.pv), 1.0 / R_IN_MOHM["PV"]),
@@ -689,7 +774,7 @@ class PRCZone:
         self.gain = torch.tensor(g_in, dtype=dtype, device=device)
         m.i_ext_r = torch.zeros(nR, dtype=dtype, device=device)
         m.i_ext_i = torch.zeros(nI, dtype=dtype, device=device)
-        self.quiet = torch.zeros(NSEG, dtype=torch.bool, device=device)
+        self.quiet = torch.zeros(m.n_in, dtype=torch.bool, device=device)
         self.v = torch.cat([m.v_r[:, 0], m.v_i[:, 0]]).float()
         self.dropped = torch.zeros(1, device=device)
         self.learning = True
@@ -717,7 +802,7 @@ class PRCZone:
     def step(self, ext_mv: torch.Tensor, fired_prev: torch.Tensor,
              brain_spikes: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         m = self.net
-        inp = brain_spikes.index_select(0, self.cortex) > 0
+        inp = self.inp.index_copy(0, self.slots, brain_spikes.index_select(0, self.cortex) > 0)
         i_ext = ext_mv.to(m.ft) * self.gain
         m.i_ext_r.copy_(i_ext[: m.nR])
         m.i_ext_i.copy_(i_ext[m.nR:])

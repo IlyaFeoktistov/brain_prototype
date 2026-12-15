@@ -5,7 +5,7 @@
 
 drop=src:dst — без пути src → dst (проверка подозреваемого). cache= — сохранить адаптированный мозг.
 
-    PYTHONPATH=tools:. .venv/bin/python tools/hippo_rest_adapt.py [seed=1] [drop=bg_pfc:md] [adapt=30] [t=20000] [prc=1]
+    PYTHONPATH=tools:. .venv/bin/python tools/hippo_rest_adapt.py [seed=1] [drop=bg_pfc:md] [adapt=30] [t=20000] [prc=1] [diag=1]
 """
 
 from __future__ import annotations
@@ -74,8 +74,13 @@ def main(o: dict) -> None:
         b.circuits["ca3"].learning = False
     b.cfg.homeostasis = True
     b.run(2500.0, port.hear(None, 2500.0))
-    for _ in range(int(o.get("adapt", 30))):
-        b.homeostasis_update(b.observe(1000.0, port.hear(None, 1000.0)))
+    for w in range(int(o.get("adapt", 30))):
+        r = b.observe(1000.0, port.hear(None, 1000.0))
+        if o.get("diag") == "1":
+            # diag=1 — частоты E всех зон по окну адаптации: где вспышка (переполнение таблицы событий).
+            print(f"окно {w + 1}: " + " ".join(f"{n} {float(r[a.E.slice].mean()):.1f}"
+                                               for n, a in b.areas.items()), flush=True)
+        b.homeostasis_update(r)
     b.cfg.homeostasis = False
     b.plasticity = False
     if o.get("cache"):

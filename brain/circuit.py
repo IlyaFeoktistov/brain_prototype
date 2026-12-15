@@ -2,7 +2,7 @@
 Зона с типами клеток по готовой модели: CA3 Kopsick et al. 2024 (J Comput
 Neurosci, https://doi.org/10.1007/s10827-024-00881-3; сеть — код авторов,
 data/anatomy/hippocampus/ca3_kopsick.json, разбор — tools/ca3_kopsick_extract.py,
-docs/CA3_TRANSFER.md). 8 типов клеток (пирамидные + 7 тормозных), клетки
+docs/transfer/CA3_TRANSFER.md). 8 типов клеток (пирамидные + 7 тормозных), клетки
 Izhikevich 2007 (9 параметров), 51 связь со своими проводимостью, временем
 спада и Tsodyks–Markram, фон по типу. Без специфичности типов сеть CA3
 неустойчива (Kopsick et al. 2023, https://doi.org/10.1007/s12559-021-09954-2)

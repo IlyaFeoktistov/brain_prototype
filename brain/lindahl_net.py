@@ -1,6 +1,6 @@
 """
 Базальные ганглии Lindahl & Hellgren Kotaleski 2016 на torch — их сеть целиком, как в коде
-авторов (шаг 4а, этап «б», б1 — docs/PBWM_TRANSFER.md).
+авторов (шаг 4а, этап «б», б1 — docs/transfer/PBWM_TRANSFER.md).
 
 Статья: eNeuro 3:e0156-16.2016, https://doi.org/10.1523/ENEURO.0156-16.2016; код —
 https://github.com/mickelindahl/bgmodel, тег 1.0.0 (версия статьи), Python 2 + NEST 2.2.2 и

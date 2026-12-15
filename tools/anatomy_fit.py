@@ -1,6 +1,6 @@
 """
 Согласование анатомического мозга с частотами in vivo в контексте всего
-мозга (ARCHITECTURE 11): фон каждого ядра (BrainConfig.nucleus_bias_mv) и
+мозга (docs/MODEL.md §1–2): фон каждого ядра (BrainConfig.nucleus_bias_mv) и
 фон колонок по слою и типу (column_gain_external_pop) подстраиваются шагами
 «стреляет больше нормы — меньше фона» (как веса фона по типам у Billeh et
 al. 2020). Цели — anatomy.RATES_HZ и column_target_hz.

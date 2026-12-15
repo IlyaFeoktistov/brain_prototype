@@ -1155,7 +1155,7 @@ class SpikingBrain:
 
     def _laminar(self, path, src: Area, dst: Area) -> tuple[Population, Population, Population, bool]:
         """
-        Из какого слоя в какой идёт путь (ARCHITECTURE 10, «Связи между зонами
+        Из какого слоя в какой идёт путь (docs/MODEL.md §5, «Связи между зонами
         по слоям»; cfg.pathway_directions): прямой — из L2/3 в L4 (E и PV —
         прямое торможение), у агранулярной зоны — в L2/3; обратный — из L5 на
         дендриты L2/3 (слой 1) и VIP; боковой — из L2/3 в L2/3; к ядрам — из
@@ -1409,7 +1409,7 @@ class SpikingBrain:
 
     def _wire_column(self, spec, area: Area) -> None:
         """
-        Связи внутри колонки (ARCHITECTURE 10, «Слои колонки»): вероятность E/I
+        Связи внутри колонки (docs/MODEL.md §3): вероятность E/I
         между слоями — Potjans Table 5; тормозная доля — по типам в отношениях
         Campagnola 2022 так, что среднее по клеткам слоя равно числу Potjans.
         Входов k = вероятность × клеток-источников в зоне. Зона меньше колонки
@@ -3098,17 +3098,18 @@ class SpikingBrain:
                 net = dict(net, ec_tm=bool(self.cfg.dg_ec_tm))
                 c = ChavlisDG(net, area, self.cfg.dt_ms, self.device, self.generator, pick + ec.start)
             elif net.get("model") == "samarth":
-                # Периринальная кора Samarth 2017 (brain/prc_samarth.py): 201 волокно авторов — случайные клетки
-                # коры мозга (net["cortex"]: зоны и слои).
-                from brain.prc_samarth import NSEG, PRCZone
+                # Периринальная кора Samarth 2017 (brain/prc_samarth.py): 201 волокно авторов — по cfg.prc_axons
+                # случайных клеток коры мозга (net["cortex"]: зоны и слои), каждая — аксон волокна.
+                from brain.prc_samarth import PRCZone
 
                 pool = [self.areas[a].layers[L]["E"] for a in net["cortex"]["areas"] if a in self.areas
                         for L in net["cortex"]["layers"]]
                 cortex = torch.cat([torch.arange(p.start, p.start + p.size) for p in pool])
-                pick = torch.randperm(len(cortex), generator=self.generator, device=self.generator.device)[:NSEG]
-                cortex = torch.sort(cortex[pick.cpu()]).values.to(self.device)
+                # перемешанный пул: PRCZone берёт первые клетки — аксонам волокон со связями
+                pick = torch.randperm(len(cortex), generator=self.generator, device=self.generator.device)
+                cortex = cortex[pick.cpu()].to(self.device)
                 c = PRCZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex,
-                            fp32=self.cfg.circuit_fp32, compile_=self.cfg.compile_step)
+                            fp32=self.cfg.circuit_fp32, compile_=self.cfg.compile_step, axons=self.cfg.prc_axons)
             elif net.get("model") == "lindahl":
                 # Префронтальная петля BG Lindahl 2016 (brain/bg_pfc.py): вход — спайки клеток
                 # коры (net["cortex"]) на попугаи входов авторов.

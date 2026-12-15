@@ -7,6 +7,10 @@ tstop (у авторов 110000). Сеть — сохранённые матри
 нескольких синапсов кора → RS и RS → RS.
 
     ~/.brain/nrnenv/bin/python tools/prc_neuron_net.py --tstop 1100 --out runs/prc_ref_1100.npz
+
+--bg_rs_hz H — фон авторов «in vivo» (закомментированный блок template_PRC*.hoc: NetStim noise 0.5 → Exp2Syn(0.5) на
+соме, τ 4/10; RS H Гц × 0.006 мкСм, PV 0.75 × 0.008, SOM 0.5 × 0.008), генератор Random123 (у авторов MCellRan4);
+--nostim — стимулы протокола с нулевой амплитудой (покой).
 """
 import argparse
 import os
@@ -18,6 +22,8 @@ import numpy as np
 ap = argparse.ArgumentParser()
 ap.add_argument('--tstop', type=float, default=1100.)
 ap.add_argument('--out', default='runs/prc_ref.npz')
+ap.add_argument('--bg_rs_hz', type=float, default=None)
+ap.add_argument('--nostim', action='store_true')
 args = ap.parse_args()
 out = os.path.abspath(args.out)
 
@@ -33,6 +39,24 @@ h(head)
 
 N = int(h.NCELL)
 types = np.array([h.types.x[i] for i in range(N)], dtype=int)
+if args.nostim:
+    for k in range(int(h.affr.stimlist.count())):
+        h.affr.stimlist.o(k).amp = 0
+bg_keep = []
+if args.bg_rs_hz is not None:
+    BG = {1: (args.bg_rs_hz, 0.006), 3: (0.75, 0.008), 4: (0.5, 0.008)}
+    for i in range(N):
+        hz, w = BG[int(types[i])]
+        cell = h.pc.gid2cell(i)
+        r = h.Random()
+        r.Random123(1000 * (i + 1))
+        r.negexp(1)
+        syn = h.Exp2Syn(cell.soma(0.5))
+        syn.tau1, syn.tau2 = 4, 10
+        ns = h.NetStim()
+        ns.number, ns.interval, ns.noise, ns.start = 1e30, 1000 / hz, 0.5, 0
+        ns.noiseFromRandom(r)
+        bg_keep += [r, syn, ns, h.NetCon(ns, syn, 0, 0, w)]
 rec = {}
 t_vec = h.Vector().record(h._ref_t, h.vdt)
 pick = {'RS': [int(i) for i in np.where(types == 1)[0][::50]],

@@ -1,5 +1,5 @@
 """
-б4б (docs/CHAT_PLAN.md шаг 4, PBWM_TRANSFER): E1 без учителя S/R — когда писать и когда читать, решают
+б4б (docs/archive/CHAT_PLAN.md шаг 4, PBWM_TRANSFER): E1 без учителя S/R — когда писать и когда читать, решают
 ворота BG Lindahl (2 канала «писать / читать», tools/bg_phrase.py gates=2), веса входов выучены в стенде
 фразы (правило PBWM + AChDecay, ISSUES 48) и перенесены (строка агента b стенда → испытание b).
 

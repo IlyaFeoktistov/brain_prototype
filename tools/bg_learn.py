@@ -1,5 +1,5 @@
 """
-б3а (docs/PBWM_TRANSFER.md): учатся ли ворота BG по дофамину — управляющая часть задачи sir2
+б3а (docs/transfer/PBWM_TRANSFER.md): учатся ли ворота BG по дофамину — управляющая часть задачи sir2
 (O'Reilly & Frank 2006, https://doi.org/10.1162/089976606775093909; код emer/leabra examples/sir2):
 «control information is all that the Matrix layer requires».
 

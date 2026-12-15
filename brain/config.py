@@ -225,6 +225,7 @@ class BrainConfig:
     delay_cortical_ms: float = 6.0
     delay_thalamocortical_ms: float = 2.0
     delay_subcortical_ms: float = 2.0
+    # Зерно случайности сборки и шума.
     seed: int = 42
     # Шаг 0.5 мс: при нём согласован фон (nucleus_bias_mv,
     # column_gain_external_pop — tools/anatomy_fit.py) и быстрые синапсы
@@ -266,7 +267,7 @@ class BrainConfig:
     size: str = os.environ.get("BRAIN_SIZE", "small")
     areas: list[AreaSpec] = field(default_factory=list)
     # Органы, которые строятся (проводка; anatomy.ORGAN_AREAS): без органа нет
-    # его зон и путей. Словесный мозг (docs/CHAT_PLAN.md, шаг 2) — без всех трёх:
+    # его зон и путей. Словесный мозг (docs/archive/CHAT_PLAN.md, шаг 2) — без всех трёх:
     # слово входит портом слов (как VisionSystemDummy у Spaun), не глазом.
     organs: tuple[str, ...] = ("eye", "ear", "hand")
     # Порт слов (орган «words», CHAT_PLAN шаг 2): words_count слов, у каждого
@@ -435,7 +436,7 @@ class BrainConfig:
     )
 
     # ------------------------------------------------------------------
-    # Слои колонки (ARCHITECTURE 10, «Слои колонки»): L2/3, L4, L5, L6;
+    # Слои колонки (docs/MODEL.md §3): L2/3, L4, L5, L6;
     # area.E — E слоя 2/3. Числа — из измерений и модели Potjans & Diesmann
     # 2014 (Table 5, 6), которая сводит анатомию (Binzegger 2004) и пары
     # клеток (Thomson & Lamy 2007).
@@ -698,7 +699,7 @@ class BrainConfig:
     # стендов-гипотез [временно]: порог реле in vivo не измерен; в таламусе
     # in vivo начало спайка (dV/dt > 10) около −49 (ядро VM крысы, Paz et al.
     # 2007, https://doi.org/10.1523/JNEUROSCI.4677-06.2007), у модели с общим
-    # V_T −50 — −39.4, как в срезе (docs/DESIGN.md «LGN: передача…»).
+    # V_T −50 — −39.4, как в срезе (docs/archive/DESIGN.md «LGN: передача…»).
     relay_v_t_mv: float | None = None
     # Гомеостаз возбудимости [гипотеза, по умолчанию выкл.]: клетка медленно
     # сдвигает свой фон к частоте покоя своего типа (anatomy.RATES_HZ, ядра;
@@ -1333,12 +1334,20 @@ class BrainConfig:
     # сила — как у синапса авторов в среднем на первый спайк. Выкл. — синапс авторов без пластичности.
     dg_ec_tm: bool = False
     # Периринальная кора (поле 36) — сеть Samarth et al. 2017 по коду авторов (brain/prc_samarth.py, КРЫСА,
-    # https://doi.org/10.1007/s00429-016-1210-4; docs/PRC_TRANSFER.md): 400 RS, 60 PV, 60 SOM, вход — 201 клетка
+    # https://doi.org/10.1007/s00429-016-1210-4; docs/transfer/PRC_TRANSFER.md): 400 RS, 60 PV, 60 SOM, вход — 201 клетка
     # L2/3 ассоциативной коры (у макаки вход PRC — TE/TEO 62%, Suzuki & Amaral 1994). Вкл.: путь ассоциативная → EC
     # (заместитель PRC/PHC) заменён путём PRC → EC (слой III PRC → EC I–III, Suzuki & Amaral 1994,
     # https://doi.org/10.1523/JNEUROSCI.14-03-01856.1994). Выкл. — прежний прямой путь. Цена: 50 подшагов 0.01 мс на
     # шаг мозга (~4.5 мс на шаг во float32, стенд tools/prc_bench.py).
     prc_zone: bool = False
+    # Аксонов в одном входном волокне PRC. Волокно авторов — сегмент кабеля электрической стимуляции: одиночный
+    # спайк волокна даёт ВПСП 5.3 мВ (медиана по мишеням) на ~110 из 400 RS (tools/prc_fiber_epsp.py, сеть авторов).
+    # Одноаксонный ВПСП E → E между зонами — 0.15 мВ (ee_psp_mv: Potjans & Diesmann 2014, https://doi.org/10.1093/cercor/bhs358, среднее in vivo Fetz 1991)
+    # → 5.3 / 0.15 ≈ 35 аксонов (измеренное отношение, не подбор). Каждый аксон — своя клетка L2/3 ассоциативной
+    # коры со своей копией синапсов волокна, вес и шаги пластичности / 35 — при залпе всех аксонов (стимуляция
+    # авторов) сумма та же. С одной клеткой на волокно каждый её спайк — стимуляция: PRC залпами, EC и DG за ней
+    # (покой 2026-12-14, CV EC 8.3). Цена: афферентных синапсов 15 266 × 35.
+    prc_axons: int = 35
 
     # ------------------------------------------------------------------
     # Глаз и рука (тело — brain/body.py, мир — brain/world.py)

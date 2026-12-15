@@ -1,5 +1,5 @@
 """
-E0 (docs/SPAUN_TRANSFER.md): эталон в Nengo — сеть держит фразу из слов и
+E0 (docs/transfer/SPAUN_TRANSFER.md): эталон в Nengo — сеть держит фразу из слов и
 повторяет её по порядку, сама останавливаясь. Устройство — как в Spaun 2.0
 (github.com/xchoo/spaun2.0, _spaun/), на готовых сетях Nengo:
 

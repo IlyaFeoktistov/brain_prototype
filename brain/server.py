@@ -202,7 +202,7 @@ class WordsLife:
     def live(self, ms: float) -> str:
         sensory = self.port.hear(None, ms) if self.port is not None else None
         rates = self.brain.observe(ms, sensory)
-        if self.murmur is not None:
+        if self.murmur is not None and getattr(self.mind.cfg, "murmur", True):
             said = self.murmur.read(rates, ms)
             if said is not None and self.on_murmur is not None:
                 self.on_murmur(*said)

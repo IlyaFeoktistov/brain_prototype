@@ -89,6 +89,8 @@ export interface FlagInfo {
   status: "debugged" | "partial" | "not_debugged" | "not_data";
   note: string;
   where: string;
+  // Упрощение: каким настоящим блоком мозга заменить (пусто — не упрощение).
+  replace: string;
   value?: boolean;
 }
 

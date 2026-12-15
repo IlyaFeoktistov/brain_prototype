@@ -8,6 +8,9 @@
   «на ходу» — меняет работу уже собранной сети; переключается в любой
     момент, состояние тоже в cfg (сохраняется с мозгом).
 
+Упрощения (временные замены настоящих блоков мозга) — флаги с полем replace: что их заменит; в вебе — своя группа,
+по кусочкам заменяются настоящей корой (ISSUES «Костыли», строка «Заменить на»).
+
 У каждого флага — статус отладки (что о нём известно по замерам) и где
 разобран. Флаги — опыты, не механизм по умолчанию: по умолчанию всё как в
 пресете «рабочий».
@@ -37,6 +40,9 @@ class Flag:
     status: str        # "debugged" | "partial" | "not_debugged" | "not_data"
     note: str          # что известно по замерам
     where: str         # где разобран
+    # Упрощение (временная замена, docs/CONSCIOUSNESS_EXAM.md «Принцип»): каким настоящим блоком мозга заменить.
+    # Пусто — флаг не упрощение (опыт или настоящий блок).
+    replace: str = ""
 
 
 FLAGS: tuple[Flag, ...] = (
@@ -68,6 +74,15 @@ FLAGS: tuple[Flag, ...] = (
          "Ток VA держит таламус и гонит карту руки залпами — отсюда шум клавиш в чате. Без него VA молчит, "
          "но рука всё равно жмёт ~9–12/с от VLp, если не включён флаг E→E руки; моторные зоны ниже целей.",
          "docs/ISSUES.md 23"),
+    Flag("murmur", "«бормотание»: слово «на уме» в «Мыслях» (прибор)", "runtime", "partial",
+         "Электрод, не речь: в тишине печатает услышанное в чате слово, чьи 40 клеток L2/3 поднялись выше фона "
+         "на 4 разброса. Узнаёт звучащее слово 7/8; в тишине без памяти не всплывает ничего. Только у мозга со словами.",
+         "docs/ISSUES.md 58, docs/VALIDATION.md «Прибор бормотания»",
+         replace="речевая моторная кора (зона Брока) с выбором слова петлёй ПФК — базальные ганглии — таламус"),
+    Flag("prc_zone", "периринальная кора Samarth 2017 (между ассоциативной и EC)", "wiring", "partial",
+         "Перенос сверен с NEURON (залпы ~1 Гц — свойство модели авторов). В мозге без фона авторов молчит; мозг "
+         "с ней ~×10 медленнее.",
+         "docs/ISSUES.md 54, docs/transfer/PRC_TRANSFER.md"),
 )
 BY_KEY = {f.key: f for f in FLAGS}
 
@@ -120,6 +135,8 @@ def switch(mind, key: str, on: bool) -> None:
     if key == "dendrite_coincidence":
         cfg.dendrite_coincidence = on
         b.set_dendrite_coincidence(on)
+    elif key == "murmur":
+        cfg.murmur = on
     elif key == "va_current_off":
         cfg.va_current_off = on
         b.bias[b.areas[VA_AREA].E.slice] += -va_bias_mv(cfg) if on else va_bias_mv(cfg)
@@ -129,4 +146,5 @@ def describe(cfg=None) -> list[dict]:
     """Флаги для веба; с cfg — значения у этого мозга (с чем он собран и что включено)."""
 
     return [{"key": f.key, "title": f.title, "kind": f.kind, "status": f.status, "note": f.note, "where": f.where,
+             "replace": f.replace,
              **({"value": value(cfg, f.key)} if cfg is not None else {})} for f in FLAGS]

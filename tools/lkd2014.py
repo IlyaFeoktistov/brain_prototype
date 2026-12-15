@@ -179,8 +179,84 @@ def load_trained(device: str):
     return W, members
 
 
+def new_network(n_pop: int, seed: int):
+    """simnew() авторов: веса до обучения (p 0.2, jee0/jie/jei0/jii), ансамбли — каждая E с вероятностью 0.05."""
+
+    g = torch.Generator().manual_seed(seed)
+    n = NE + NI
+    W = torch.zeros(n, n)                                               # [после, до]
+    W[:NE, :NE] = JEE0
+    W[NE:, :NE] = JIE                                                   # E → I
+    W[:NE, NE:] = JEI0                                                  # I → E
+    W[NE:, NE:] = JII
+    W *= (torch.rand(n, n, generator=g) < P).float()
+    W.fill_diagonal_(0.0)
+    members = [(torch.rand(NE, generator=g) < 0.05).nonzero().squeeze(1) for _ in range(n_pop)]
+    return W, members
+
+
+def pairs(o: dict) -> None:
+    """
+    Связывание пар (кандидат памяти пар, ROADMAP «Дальше» 2): необученная сеть, ансамбли 0+1 и 2+3 стимулируются
+    вместе по протоколу статьи (+8 кГц, 1 с, паузы 3 с; первые 10 с без STDP), затем проба — один ансамбль слабым
+    стимулом статьи (+2 кГц, 500 мс, STDP выкл.): частота партнёра против чужих ансамблей, клетки общие с пробой —
+    исключены.
+    """
+
+    dev = o.get("device", "cpu")
+    reps = int(o.get("reps", 10))
+    W, members = new_network(4, int(o.get("seed", 1)))
+    net = Net(W, members, dev, seed=int(o.get("seed", 1)))
+    t0 = time.time()
+
+    def run(ms: float, rec=None):
+        for _ in range(round(ms / DT)):
+            spk = net.step()
+            if rec is not None:
+                rec += spk.float()
+
+    run(10_000.0)                                                       # переходные без STDP
+    net.stdp_on = True
+    for r in range(reps):
+        for a, b in ((0, 1), (2, 3)):
+            net.stimulate(a, 8.0)
+            net.stimulate(b, 8.0)
+            run(1000.0)
+            net.stimulate(a, -8.0)
+            net.stimulate(b, -8.0)
+            run(3000.0)
+        print(f"повтор {r + 1}/{reps} [{time.time() - t0:.0f} с]", flush=True)
+    net.stdp_on = False
+    sets = [set(m.tolist()) for m in members]
+    w = net.W
+    def mean_w(a, b):
+        ia, ib = members[a].to(dev), members[b].to(dev)
+        blk = w[ia][:, ib]
+        return float(blk[blk > 0].mean())
+    print("средний вес E → E (до 2.86): " + ", ".join(f"{a}→{b} {mean_w(a, b):.2f}"
+          for a, b in ((0, 0), (0, 1), (1, 0), (0, 2), (2, 3), (0, 3))), flush=True)
+    for probe in range(4):
+        rec = torch.zeros(NE + NI, device=dev)
+        trials = int(o.get("trials", 5))
+        for _ in range(trials):
+            run(1000.0)
+            net.stimulate(probe, 2.0)
+            run(500.0, rec)
+            net.stimulate(probe, -2.0)
+        hz = rec / (trials * 0.5)
+        out = []
+        for k in range(4):
+            only = torch.tensor(sorted(sets[k] - sets[probe]), dtype=torch.long, device=dev) if k != probe else members[k].to(dev)
+            out.append(f"{k}: {float(hz[only].mean()):.2f}")
+        partner = probe ^ 1
+        print(f"проба {probe} (партнёр {partner}) — частота ансамблей, Гц: " + ", ".join(out), flush=True)
+    print(f"[{time.time() - t0:.0f} с]", flush=True)
+
+
 def main(o: dict) -> None:
     torch.set_num_threads(int(o.get("threads", 2)))
+    if o.get("pairs") == "1":
+        return pairs(o)
     dev = o.get("device", "cpu")
     W, members = load_trained(dev)
     net = Net(W, members, dev, seed=int(o.get("seed", 1)))

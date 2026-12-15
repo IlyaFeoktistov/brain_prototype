@@ -284,7 +284,9 @@ function FlagRow({ flag, checked, disabled, onChange }: {
       <input type="checkbox" checked={checked} disabled={disabled || !onChange} onChange={(e) => onChange?.(e.target.checked)} />
       <span>
         {flag.title} <span className={`flag-status ${flag.status}`}>{FLAG_STATUS[flag.status]}</span>
+        {flag.replace && <span className="flag-status not_data" title="временная замена настоящего блока мозга">упрощение</span>}
         <small className="muted">{flag.note}</small>
+        {flag.replace && <small className="muted">Заменить на: {flag.replace}</small>}
       </span>
     </label>
   );
@@ -299,8 +301,9 @@ function BrainFlags({ info }: { info: (text: string) => void }) {
     setBusy(true);
     api.setFlag(key, on).then(setState).catch((e) => info(`Ошибка: ${(e as Error).message}`)).finally(() => setBusy(false));
   };
-  const wiring = state.flags.filter((f) => f.kind === "wiring");
-  const runtime = state.flags.filter((f) => f.kind === "runtime");
+  const simple = state.flags.filter((f) => f.replace);
+  const wiring = state.flags.filter((f) => f.kind === "wiring" && !f.replace);
+  const runtime = state.flags.filter((f) => f.kind === "runtime" && !f.replace);
   return (
     <div className="menu-group">
       <h4>Флаги</h4>
@@ -309,6 +312,9 @@ function BrainFlags({ info }: { info: (text: string) => void }) {
         {state.neurons.toLocaleString("ru")} нейронов. Проводка — с чем мозг создан (меняется только новым мозгом):
       </p>
       {wiring.map((f) => <FlagRow key={f.key} flag={f} checked={!!f.value} />)}
+      {simple.length > 0 && <p className="muted">Упрощения — временные замены настоящих блоков мозга (по кусочкам меняются на настоящую кору); проводочные — только новым мозгом:</p>}
+      {simple.map((f) => <FlagRow key={f.key} flag={f} checked={!!f.value} disabled={busy}
+                                  onChange={f.kind === "runtime" ? (on) => toggle(f.key, on) : undefined} />)}
       <p className="muted">На ходу (сохраняются с мозгом):</p>
       {runtime.map((f) => <FlagRow key={f.key} flag={f} checked={!!f.value} disabled={busy} onChange={(on) => toggle(f.key, on)} />)}
     </div>

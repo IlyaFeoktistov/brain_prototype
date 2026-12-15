@@ -127,7 +127,7 @@ PRESETS: dict[str, Preset] = {
     p.name: p
     for p in (
         Preset(
-            "working", "рабочий мозг: подогнанный зрительный путь, учит буквы",
+            "working", "рабочий мозг: подогнанный зрительный путь, 10 букв выучены с учителем-зажимом (ISSUES 7)",
             fit="lgn-a", homeo="lgn-d-pop-tcind", relay_v_t_mv=-59.0, trn_scale=0.1,
             us_paths=(LETTERS_PATH,), weights={LETTERS_PATH: "letters_us_phi60_s{seed}.pt"},
             letters="абвгдежзик",

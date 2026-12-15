@@ -384,7 +384,7 @@ class ChavlisDG:
         for k in self.state_keys():
             if k not in state:
                 continue                      # кэш без синапса Madar/Bird — его X, U с начала
-            x = state[k]
+            x = state[k].to(getattr(self, k).device)      # файл читается на CPU, состояние сети — на её устройстве
             if k in ("s", "r") and self.grouped:
                 x = x[self.first]
             getattr(self, k).copy_(x)

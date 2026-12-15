@@ -446,6 +446,7 @@ class BrainHost:
             "live": self.live,
             "homeostasis": self.slow_homeo,
             "developDoneS": float(getattr(self.mind.cfg, "develop_done_s", 0.0)),
+            "developTargetS": float(getattr(self.mind.cfg, "develop_target_s", 0.0)),
             "homeoShiftMv": float(brain.homeo_shift.abs().mean()) if getattr(brain, "homeo_shift", None) is not None else 0.0,
             "brain": Path(self.mind.cfg.save_path).name,
             "timeMs": brain.time_ms,
@@ -597,15 +598,21 @@ class BrainHost:
         self.busy = label
         self.emit(self.status())
 
+        mind = self.mind
         try:
-            mind = self.mind
-            future.set_result(fn())
-
+            result = fn()
             if self.mind is not mind:
                 self._attach()
+            future.set_result(result)
         except Exception as error:  # noqa: BLE001 — вернуть вызывающему, мозг жив
             from brain.develop import Stopped
 
+            if self.mind is not mind and self.mind is not None:
+                # Новый мозг уже сохранён (собран, ISSUES 60) — подключить и при ошибке развития.
+                try:
+                    self._attach()
+                except Exception:  # noqa: BLE001
+                    pass
             self.info(f"{error}" if isinstance(error, Stopped) else f"Ошибка: {error}")
             future.set_exception(error)
         finally:
@@ -801,64 +808,92 @@ class BrainHost:
         if Path(cfg.save_path).exists():
             raise ValueError(f"мозг {Path(cfg.save_path).name} уже есть")
 
-        def progress(w: int, n: int, rates) -> None:
-            self.busy = f"развитие: {w + 1} из {n} с"
-            self.emit(self.status())
-
         # Переменная веба BRAIN_EVENT_OVERFLOW — уже при сборке и развитии (иначе первый
         # залп развития роняет создание; _attach применяет её только после).
         overflow = os.environ.get("BRAIN_EVENT_OVERFLOW")
         if overflow:
             cfg.event_overflow = overflow
-        # Новый мозг становится текущим только целиком: при ошибке сборки или
-        # развития остаётся прежний (иначе поток жизни видит мозг без сессии).
         from brain.develop import BUDGET_S
 
         if develop_s > BUDGET_S:
             raise ValueError(f"развитие не больше {BUDGET_S:.0f} с (ускоренный гомеостаз ≈ сутки подстройки)")
+        # Собрал — сразу сохранил (ISSUES 60): прерванное развитие не теряет сборку. Развитие — отдельным шагом,
+        # кусками с сохранением; «стоп» ставит его на паузу, «продолжить развитие» — с того же места.
+        self.busy = "сборка мозга"
+        self.emit(self.status())
         if chosen:
-            mind = chosen.build(seed, cfg=cfg, develop_s=develop_s, on_window=progress, stop=self.stopping.is_set)
+            mind = chosen.build(seed, cfg=cfg, develop_s=develop_s, develop_now=False)
         else:
             mind = Mind(cfg)
-            if develop_s > 0:
-                from brain.develop import develop
-
-                develop(mind, develop_s, on_window=progress, stop=self.stopping.is_set)
-        mind.cfg.develop_done_s = float(develop_s)
+        mind.cfg.develop_done_s = 0.0
+        mind.cfg.develop_target_s = float(develop_s)
         flags.after_build(mind)
         mind.save()
+        self.info(f"мозг {Path(cfg.save_path).name} собран и сохранён"
+                  + (f"; развитие {develop_s:.0f} с — можно остановить и продолжить позже" if develop_s > 0 else ""))
         self.mind = mind
+        if develop_s > 0:
+            self._develop(mind, float(develop_s))
         return cfg.save_path
 
-    def develop_more(self, seconds: float) -> dict:
+    # Сколько секунд модели развития между сохранениями мозга (ISSUES 60): потеря при обрыве — не больше куска.
+    DEVELOP_CHUNK_S = 10.0
+
+    def _develop(self, mind: Mind, target_s: float, label: str = "развитие") -> float:
         """
-        Доразвить готовый мозг: ускоренный гомеостаз ещё seconds с, но всего не больше
-        develop.BUDGET_S на мозг (при создании + доразвитие). Без прогрева — мозг уже живёт.
+        Развитие до target_s с модели всего (cfg.develop_done_s — уже прожито), кусками по DEVELOP_CHUNK_S с
+        сохранением мозга после каждого. «Стоп» (stopping) — пауза: прожитые окна засчитываются, мозг сохраняется,
+        исключения нет — мозг остаётся текущим. Возвращает прожитое за этот вызов, с.
         """
 
-        from brain.develop import BUDGET_S, WINDOW_MS, develop
+        from brain.develop import WARM_MS, WINDOW_MS, Stopped, develop
+
+        start = mind.cfg.develop_done_s
+        while mind.cfg.develop_done_s < target_s - 1e-6:
+            done = mind.cfg.develop_done_s
+            chunk = min(self.DEVELOP_CHUNK_S, target_s - done)
+            windows = [0]
+
+            def progress(w: int, n: int, rates) -> None:
+                windows[0] = w + 1
+                self.busy = f"{label}: {done + w + 1:.0f} из {target_s:.0f} с"
+                self.emit(self.status())
+
+            stopped = False
+            try:
+                # Прогрев — только в самом начале развития (после сборки), дальше мозг уже живёт.
+                develop(mind, chunk, warm_ms=WARM_MS if done == 0 else 0.0, on_window=progress,
+                        stop=self.stopping.is_set)
+            except Stopped:
+                stopped = True
+            mind.cfg.develop_done_s = done + windows[0] * WINDOW_MS / 1000.0
+            mind.save()
+            if stopped:
+                self.info(f"развитие на паузе: прожито {mind.cfg.develop_done_s:.0f} из {target_s:.0f} с, мозг сохранён "
+                          "— «продолжить развитие» в меню")
+                break
+        return mind.cfg.develop_done_s - start
+
+    def develop_more(self, seconds: float | None = None) -> dict:
+        """
+        Продолжить развитие (seconds=None — до заданного при создании, cfg.develop_target_s) или доразвить ещё
+        seconds с; всего не больше develop.BUDGET_S на мозг. Кусками с сохранением, «стоп» — пауза (_develop).
+        """
+
+        from brain.develop import BUDGET_S
 
         mind = self.need()
-        left = BUDGET_S - mind.cfg.develop_done_s
-        s = min(float(seconds), left)
-        if s < 1.0:
-            raise ValueError(f"бюджет развития исчерпан: прожито {mind.cfg.develop_done_s:.0f} из {BUDGET_S:.0f} с — "
-                             "дальше только медленный гомеостаз")
-
-        done = [0]
-
-        def progress(w: int, n: int, rates) -> None:
-            done[0] = w + 1
-            self.busy = f"доразвитие: {w + 1} из {n} с"
-            self.emit(self.status())
-
-        before = mind.cfg.develop_done_s
-        try:
-            develop(mind, s, warm_ms=0.0, on_window=progress, stop=self.stopping.is_set)
-        finally:
-            # Прожитые окна — в бюджет, и при остановке посреди (сдвиги фона уже в мозге).
-            mind.cfg.develop_done_s = before + done[0] * WINDOW_MS / 1000.0
-        return {"developed": mind.cfg.develop_done_s - before, "done": mind.cfg.develop_done_s, "budget": BUDGET_S}
+        done = mind.cfg.develop_done_s
+        target = getattr(mind.cfg, "develop_target_s", 0.0) if seconds is None else done + float(seconds)
+        target = min(target, BUDGET_S)
+        if target - done < 1.0:
+            raise ValueError(f"развивать нечего: прожито {done:.0f} с из {'заданных ' + format(target, '.0f') if seconds is None else 'бюджета ' + format(BUDGET_S, '.0f')} с"
+                             + ("" if seconds is None else " — дальше только медленный гомеостаз"))
+        if seconds is not None:
+            mind.cfg.develop_target_s = max(getattr(mind.cfg, "develop_target_s", 0.0), target)
+        lived = self._develop(mind, target, "доразвитие" if seconds is not None else "развитие")
+        return {"developed": lived, "done": mind.cfg.develop_done_s, "budget": BUDGET_S,
+                "target": mind.cfg.develop_target_s}
 
     def save(self) -> str:
         return str(self.need().save())
@@ -1061,14 +1096,15 @@ async def homeostasis(body: Flag) -> dict:
 
 
 class Develop(BaseModel):
-    seconds: float
+    # None — продолжить развитие до заданного при создании (после паузы); число — доразвить ещё столько с.
+    seconds: float | None = None
 
 
 @app.post("/api/develop")
 async def develop_more(body: Develop) -> dict:
-    """Доразвить готовый мозг (ускоренный гомеостаз) в пределах бюджета 30 с на мозг."""
+    """Продолжить развитие (seconds не задан) или доразвить готовый мозг; бюджет 30 с на мозг; «стоп» — пауза."""
 
-    return await _run(lambda: host.develop_more(body.seconds), "доразвитие")
+    return await _run(lambda: host.develop_more(body.seconds), "развитие" if body.seconds is None else "доразвитие")
 
 
 @app.get("/api/health")

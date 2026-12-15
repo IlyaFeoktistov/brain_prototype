@@ -163,6 +163,15 @@ export function App() {
     return (
       <div className="boot">
         <Chooser brains={brains} info={(text) => add("info", text)} onClose={status.loaded ? () => setChoosing(false) : undefined} />
+        {status.busy && (
+          <p className="boot-log">
+            {status.busy}…{" "}
+            {status.busy.startsWith("развитие") && (
+              <button type="button" onClick={() => api.stop().then(() => add("info", "развитие — на паузу (мозг сохранится)")).catch(() => undefined)}
+                      title="мозг уже собран и сохранён; пауза засчитает прожитое и сохранит его — продолжить можно позже из меню">пауза</button>
+            )}
+          </p>
+        )}
         <div className="boot-log">{entries.slice(-6).map((e) => <p key={e.id} className="muted">{e.text}</p>)}</div>
       </div>
     );

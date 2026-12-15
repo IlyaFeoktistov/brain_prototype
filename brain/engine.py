@@ -4563,6 +4563,12 @@ class SpikingBrain:
             for i, pop in enumerate(pops):
                 self.homeo_pop[pop.slice] = i
             self.homeo_npop = len(pops)
+            saved = getattr(self, "_homeo_saved", None)
+            if saved:
+                # Продолжение после загрузки: сдвиг и средние частоты — сохранённые (ISSUES 52).
+                for k, v in saved.items():
+                    getattr(self, k).copy_(v)
+                self._homeo_saved = None
 
         k = 1.0 / max(1, cfg.homeostasis_avg_windows)
         self.homeo_rate.mul_(1.0 - k).add_(rates[: self.n] * k)
@@ -4622,11 +4628,20 @@ class SpikingBrain:
                 "innate_mean": {p.name: p.innate_mean for p in self.plastic},
             },
             "generator": self.generator.get_state(),
+            # Гомеостаз (ISSUES 52): сдвиг уже вшит в bias, но без счётчика сдвига предел ±homeostasis_max_mv после
+            # загрузки отсчитывался заново, а средняя частота окон — с нуля; нужно для продолжения развития.
+            "homeostasis": {k: getattr(self, k) for k in ("homeo_shift", "homeo_rate")
+                            if getattr(self, k, None) is not None},
         }
 
     def load_state_dict(self, state: dict) -> None:
         self._restore(state["dynamic"])
         self.time_ms = state["time_ms"]
+        homeo = state.get("homeostasis") or {}
+        if homeo:
+            # Цели и номера популяций строятся заново по анатомии (homeostasis_update), сдвиг и средние — из файла.
+            self.homeo_target = None
+            self._homeo_saved = {k: v.to(self.device) for k, v in homeo.items()}
 
         synapses = state["synapses"]
 

@@ -325,20 +325,27 @@ const DEVELOP_BUDGET_S = 30;
 
 function DevelopMore({ status, actions }: { status: Status; actions: MenuActions }) {
   const done = status.developDoneS ?? 0;
+  const target = status.developTargetS ?? 0;
   const left = Math.max(0, DEVELOP_BUDGET_S - done);
+  const developing = !!status.busy && status.busy.startsWith("развитие");
   const [seconds, setSeconds] = useState(Math.min(10, Math.floor(left)) || 1);
   const fail = (e: unknown) => actions.info(`Ошибка: ${(e as Error).message}`);
   if (!status.loaded) return null;
   return (
     <p className="buttons" title="ускоренный гомеостаз — фаза развития: всего не больше 30 с модельного времени на мозг (≈ сутки подстройки). Доразвивать — до обучения: подстройка частот стирает выученные различия клеток">
-      развитие: {done.toFixed(0)} из {DEVELOP_BUDGET_S} с{" "}
-      {left >= 1 ? <>
+      развитие: {done.toFixed(0)} из {target > 0 ? target.toFixed(0) : DEVELOP_BUDGET_S} с{" "}
+      {developing && <button type="button" onClick={() => api.stop().then(() => actions.info("развитие — на паузу (мозг сохранится)")).catch(fail)}
+                             title="остановить развитие: прожитое засчитается, мозг сохранится — продолжить можно позже, и после перезапуска сервера">пауза</button>}
+      {!developing && target - done >= 1 && <button type="button" disabled={!!status.busy}
+                             onClick={() => { actions.info(`продолжаю развитие с ${done.toFixed(0)} до ${target.toFixed(0)} с…`); api.developContinue().then((r) => actions.info(`развитие: ${r.done} из ${r.target} с`)).catch(fail); }}
+                             title="продолжить развитие с того же места до заданного при создании">продолжить развитие</button>}{" "}
+      {!developing && target - done < 1 && left >= 1 ? <>
         <input type="number" min={1} max={Math.floor(left)} step={1} value={seconds}
                onChange={(e) => setSeconds(Math.max(1, Math.min(Math.floor(left), Number(e.target.value))))} style={{ width: "4em" }} />{" "}
         <button type="button" disabled={!!status.busy}
                 onClick={() => { actions.info(`доразвитие ${seconds} с (модельных)…`); api.developMore(seconds).then((r) => actions.info(`доразвито ${r.developed} с: всего ${r.done} из ${r.budget} с`)).catch(fail); }}>
           доразвить</button>
-      </> : <span className="muted"> — бюджет исчерпан, дальше медленный гомеостаз</span>}
+      </> : !developing && left < 1 ? <span className="muted"> — бюджет исчерпан, дальше медленный гомеостаз</span> : null}
     </p>
   );
 }

@@ -54,6 +54,7 @@ export interface Status {
   homeoShiftMv?: number;
   // Сколько ускоренного гомеостаза (развития) мозг уже прожил, с (бюджет 30).
   developDoneS?: number;
+  developTargetS?: number;
   brain?: string;
   timeMs?: number;
   hour?: number;

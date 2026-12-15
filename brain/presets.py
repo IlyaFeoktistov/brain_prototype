@@ -85,12 +85,14 @@ class Preset:
     def homeo_file(self, seed: int) -> Path:
         return preset_file(f"fits/{self.homeo}-s{seed}-homeo.pt")
 
-    def finish(self, mind: Mind, seed: int = 1, develop_s: float = 0.0, on_window=None, stop=None) -> None:
+    def finish(self, mind: Mind, seed: int = 1, develop_s: float = 0.0, on_window=None, stop=None,
+               develop_now: bool = True) -> None:
         """
         Правки после сборки: TRN, гомеостаз, выученные веса. develop_s > 0 —
         вместо сохранённых сдвигов гомеостаза мозг развивается develop_s с
         (brain/develop.py) и сдвигает фон под ту анатомию, что собрана сейчас;
-        on_window — прогресс развития.
+        on_window — прогресс развития. develop_now=False — сдвиги не берутся из файла, но и развития здесь нет:
+        его ведёт вызывающий отдельным прерываемым шагом (brain/server.py, ISSUES 60).
         """
 
         b = mind.brain
@@ -104,19 +106,20 @@ class Preset:
         for path, f in self.weights.items():
             w = torch.load(preset_file(f.format(seed=seed)), map_location=b.device)["weight"]
             next(p for p in b.projections if p.name == path).weight.copy_(w)
-        if develop_s:
+        if develop_s and develop_now:
             from brain.develop import develop
 
             develop(mind, develop_s, on_window=on_window, stop=stop)
 
-    def build(self, seed: int = 1, cfg: BrainConfig | None = None, develop_s: float = 0.0, on_window=None, stop=None) -> Mind:
+    def build(self, seed: int = 1, cfg: BrainConfig | None = None, develop_s: float = 0.0, on_window=None, stop=None,
+              develop_now: bool = True) -> Mind:
         """Собрать мозг пресета (cfg — уже настроенный self.config(seed) с правками вызывающего)."""
 
         lost = self.missing(seed, develop=bool(develop_s))
         if lost:
             raise FileNotFoundError("нет файлов пресета «%s»: %s" % (self.name, ", ".join(map(str, lost))))
         mind = Mind(cfg or self.config(seed))
-        self.finish(mind, seed, develop_s, on_window, stop)
+        self.finish(mind, seed, develop_s, on_window, stop, develop_now)
         return mind
 
 

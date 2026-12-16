@@ -52,8 +52,11 @@ def main(o: dict) -> None:
             b.observe(300.0, port.hear(None, 300.0))
             m.learn(w, (rr / 300 - rest)[m.cells])
 
+    from brain.lkd_memory import word_tiles
+    l23 = word_tiles(b, "L23")
+
     def probe(tag):
-        ens = lambda r: [float(r[area.E.slice][mm].mean()) for mm in z.members[:4]]
+        ens = lambda r: [float(r[area.E.slice][mm].mean()) for mm in z.members[:4]] + [float(r[l23[k]].mean()) for k in range(4)]
         for w in words:
             base = ens(b.observe(1500.0, port.hear(None, 1500.0)))
             during = ens(b.observe(200.0, port.hear(w, 200.0)))
@@ -64,6 +67,7 @@ def main(o: dict) -> None:
                     hits[got[0]] = hits.get(got[0], 0) + 1
             print(f"  {tag}: слово {w + 1} (партнёр {(w ^ 1) + 1}) — ансамбли 1–4 фон → на слове, Гц: "
                   + ", ".join(f"{k + 1}: {base[k]:.1f}→{during[k]:.1f}" for k in range(4))
+                  + "; плитки L2/3 коры 1–4: " + ", ".join(f"{base[4 + k]:.1f}→{during[4 + k]:.1f}" for k in range(4))
                   + f"; всплыло после {hits or '—'}", flush=True)
 
     probe("до учёбы")

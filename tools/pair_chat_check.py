@@ -69,23 +69,31 @@ def main(o: dict) -> None:
                               + [f"_{i}" for i in range(11, 16)] + ["лает"]):
             life._word(w)
     cortex: dict = {}
+    memr: dict = {}
+    zm = b.circuits["pair_memory"]
+    m0 = zm.area.E.start
     orig_read = Murmur.read
 
     def spy2(self, rates, ms):
         for w in self.pick:
             cortex.setdefault(w, []).append(float(rates[l23[w]].mean()))
+            memr.setdefault(w, []).append(float(rates[m0 + zm.members[w]].mean()))
         return spy(self, rates, ms)
 
     Murmur.read = spy2
 
     def tell(text):
         cortex.clear()
+        memr.clear()
         seen.clear()
         out = life.reply(text).split("\n")
         diag = " | ".join(f"{life.vocab[w]} z{z:+.1f} доля {x:.2f} (фон {m:.2f})" for w, (z, x, m) in sorted(seen.items()))
         ctx = " | ".join(f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(cortex.items()) if not life.vocab[w].startswith("_"))
         print(f"> {text}\n" + "\n".join(x for x in out if x.startswith("ответ")) + f"\n  прибор: {diag}"
-              + f"\n  кора L2/3 плиток в ответе, Гц: {ctx}", flush=True)
+              + f"\n  кора L2/3 плиток в ответе, Гц: {ctx}"
+              + "\n  ансамбли памяти в ответе, Гц: " + " | ".join(
+                  f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(memr.items()) if not life.vocab[w].startswith("_")),
+              flush=True)
     b.plasticity = False
     for w in ("кошка", "мяукает", "собака", "лает", "рыба"):
         tell(w)                                          # отпечатки слов для прибора, до учёбы
@@ -94,11 +102,25 @@ def main(o: dict) -> None:
     print(f"--- до учёбы [{time.time() - t0:.0f} с]", flush=True)
     tell("кошка")
     tell("собака")
+    def wsum():
+        # Средний вес E → E (пВ·…, как у авторов): внутри ансамбля, к партнёру, к чужому слову; потолок JEEMAX 21.4.
+        from brain.lkd_memory import NE
+        W = zm.W[:NE, :NE]
+        def m(a, c):
+            blk = W[zm.members[a]][:, zm.members[c]]
+            msk = zm.mask[:NE, :NE][zm.members[a]][:, zm.members[c]]
+            return float(blk.sum() / msk.sum().clamp(min=1))
+        ids = {life.vocab[w]: w for w in zm_ids}
+        k_, mj, so = ids["кошка"], ids["мяукает"], ids["собака"]
+        return (f"веса кошка→кошка {m(k_, k_):.1f}, кошка→мяукает {m(k_, mj):.1f}, мяукает→кошка {m(mj, k_):.1f}, "
+                f"кошка→собака {m(k_, so):.1f}, фон E→E {float(W.sum() / zm.mask[:NE, :NE].sum()):.2f}")
+    zm_ids = [w for w in range(len(life.vocab)) if not life.vocab[w].startswith("_")]
+    print(f"до учёбы: {wsum()}", flush=True)
     b.plasticity = True
     for k in range(int(o.get("reps", 6))):
         life.reply(o.get("pair1", "кошка+мяукает"))
         life.reply(o.get("pair2", "собака+лает"))
-        print(f"учёба {k + 1} [{time.time() - t0:.0f} с]", flush=True)
+        print(f"учёба {k + 1}: {wsum()} [{time.time() - t0:.0f} с]", flush=True)
     b.plasticity = False
     for _ in range(50):
         life.live(100.0)                                 # окнами 100 мс, как живой режим: фон прибора по окнам

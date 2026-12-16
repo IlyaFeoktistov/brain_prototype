@@ -3162,6 +3162,19 @@ class SpikingBrain:
                         data = circuit.load(path.circuit_inhibitory)
                         c.add_spike_input_inhibitory(data["types"], data["contacts_per_granule"],
                                                      anatomy.RATES_HZ.get(path.src, 1.0))
+            if spec.name == "ca3" and getattr(self.cfg, "pair_ca3", False) and isinstance(c, circuit.TypedCircuit) \
+                    and any(x.name == "words" and x.area in self.areas for x in self.cfg.sensors()):
+                # Память пар на CA3 — упрощение стыка (brain/word_ca3.py, ISSUES 61): слова от плиток коры, мимо EC/DG.
+                from brain.lkd_memory import word_tiles
+                from brain.word_ca3 import WordCA3
+
+                c.words = WordCA3(c, word_tiles(self, "L4"), word_tiles(self, "L23"), self.decay_m, self.cfg.seed)
+                c.drive = c.words.drive
+                g = float(getattr(self.cfg, "pair_ca3_gain", 1.0))
+                c.a_plus, c.a_minus = c.a_plus * g, c.a_minus * g
+                # Запись при подавленных рекуррентных (Hasselmo): без него к ~16 повторам CA3 уходила в судорожный
+                # залп, правило авторов усиливало всё разом, нормировка срезала пару (зерно 2: вес 14 → 6, 2026-12-16).
+                c.encode_scale = torch.where(c.is_pp, 1.0 - float(self.cfg.ach_suppression), 1.0)
             cells = area.cells
             self.noise_gain[cells] = 0.0
             self.adapt_b[cells] = 0.0

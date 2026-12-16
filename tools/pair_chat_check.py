@@ -23,8 +23,10 @@ def main(o: dict) -> None:
     t0 = time.time()
     cfg = BrainConfig()
     cfg.organs, cfg.seed, cfg.circuit_fp32 = ("words",), int(o.get("seed", 1)), True
-    flags.configure(cfg, {"small_columns": True, "pair_memory": True})
+    ca3 = o.get("mem") == "ca3"                              # память пар на CA3 Kopsick (brain/word_ca3.py)
+    flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3})
     cfg.pair_memory_gain = float(o.get("gain", cfg.pair_memory_gain))
+    cfg.pair_ca3_gain = float(o.get("ca3_gain", cfg.pair_ca3_gain))
     if o.get("only"):
         cfg.only_areas = tuple(o["only"].split(","))         # мозг из зон цепи (ROADMAP «Порядок сборки»)
     cfg.size = "81000"
@@ -70,8 +72,12 @@ def main(o: dict) -> None:
             life._word(w)
     cortex: dict = {}
     memr: dict = {}
-    zm = b.circuits["pair_memory"]
-    m0 = zm.area.E.start
+    if ca3:
+        cc = b.circuits["ca3"]
+        zm, m0 = cc.words, cc.first
+    else:
+        zm = b.circuits["pair_memory"]
+        m0 = zm.area.E.start
     orig_read = Murmur.read
 
     def spy2(self, rates, ms):
@@ -104,6 +110,19 @@ def main(o: dict) -> None:
     tell("собака")
     def wsum():
         # Средний вес E → E (пВ·…, как у авторов): внутри ансамбля, к партнёру, к чужому слову; потолок JEEMAX 21.4.
+        if ca3:
+            syn = cc.is_pp.nonzero(as_tuple=True)[0]
+            pre = cc.stp_pre[cc.syn_s[syn]]
+            post = cc.g_cell[cc.syn_g[syn]]
+            w = cc.wm[syn] * cc.w0
+            word = cc.words.word_of
+            def m(a, c):
+                sel = (word[pre] == a) & (word[post] == c)
+                return float(w[sel].mean()) if bool(sel.any()) else float("nan")
+            ids = {life.vocab[x]: x for x in zm_ids}
+            k_, mj, so = ids["кошка"], ids["мяукает"], ids["собака"]
+            return (f"веса кошка→кошка {m(k_, k_):.3f}, кошка→мяукает {m(k_, mj):.3f}, мяукает→кошка {m(mj, k_):.3f}, "
+                    f"кошка→собака {m(k_, so):.3f}, все PC→PC {float(w.mean()):.3f}, потолок {cc.wmax}")
         from brain.lkd_memory import NE
         W = zm.W[:NE, :NE]
         def m(a, c):
@@ -121,10 +140,14 @@ def main(o: dict) -> None:
         life.reply(o.get("pair1", "кошка+мяукает"))
         life.reply(o.get("pair2", "собака+лает"))
         print(f"учёба {k + 1}: {wsum()} [{time.time() - t0:.0f} с]", flush=True)
+        if str(k + 1) in o.get("probe", "").split(","):
+            b.plasticity = False
+            tell("кошка")
+            b.plasticity = True
     b.plasticity = False
     for _ in range(50):
         life.live(100.0)                                 # окнами 100 мс, как живой режим: фон прибора по окнам
-    z = b.circuits["pair_memory"]
+    z = b.circuits["ca3" if ca3 else "pair_memory"]
     print(f"--- после учёбы (потеряно спайки/LTP {int(z.dropped)}/{int(z.stdp_dropped)}) [{time.time() - t0:.0f} с]", flush=True)
     for q in ("кошка", "собака", "рыба", "кошка", "собака"):
         tell(q)

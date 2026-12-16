@@ -343,6 +343,9 @@ class TypedCircuit:
         # при частотах покоя источников, мВ (set_rest_input; до вызова — 0).
         self.gain = torch.ones(n, device=device)
         self.rest_mv = torch.zeros(n, device=device)
+        # Слова от плиток коры (память пар на CA3, brain/word_ca3.py; cfg.pair_ca3) — подключает движок.
+        self.words = None
+        self.encode_scale = None      # множитель передачи синапсов на время учёбы (память пар на CA3)
 
     def _init_stdp(self, net: dict, links: list, g_off: list) -> None:
         """
@@ -859,6 +862,11 @@ class TypedCircuit:
         val = eff.index_select(0, self.syn_s.index_select(0, syn))
         if self.stdp is not None:
             val = val * self.wm.index_select(0, syn)
+        if learn and self.encode_scale is not None:
+            # Запись: ацетилхолин подавляет рекуррентные PC → PC (Hasselmo 2006, https://doi.org/10.1016/j.conb.2006.09.002;
+            # карбахол — на 70–90%, Hasselmo, Schnell & Barkai 1995, https://doi.org/10.1523/JNEUROSCI.15-07-05249.1995,
+            # крыса, срез CA3). Упрощение: уровень ACh — по учёбе зоны, не по новизне (ISSUES 61).
+            val = val * self.encode_scale.index_select(0, syn)
         self.G.index_add_(0, self.syn_g.index_select(0, syn), val)
         if learn:
             self._ltd(syn, t_now)
@@ -889,6 +897,9 @@ class TypedCircuit:
             drive = torch.cat([drive[: self.npc_in] - self.in_rest_pa, drive[self.npc_in:]])
             if self.inh_state:
                 drive = drive.index_add(0, self.inh_cells, -self.inh_rest_pa)
+
+        if self.words is not None:
+            drive = drive + self.words.current(brain_spikes)
 
         # 5. Мембрана: подшаги RK4; рефрактерность — с прошлого шага.
         h = self.dt / self.substeps
@@ -929,6 +940,8 @@ class TypedCircuit:
             spikes = spikes & ((self.tick - self.last_spike).float() * self.dt > self.ref_ms)
             self.last_spike.copy_(torch.where(spikes, self.tick, self.last_spike))
 
+        if self.words is not None:
+            self.words.output(spikes)
         self.v.copy_(v)
         self.u.copy_(uu)
         self.tick.add_(1)

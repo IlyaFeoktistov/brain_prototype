@@ -99,7 +99,12 @@ class Murmur:
         self.vocab = vocab
         sensor = next(x for x in brain.sensors if x.name == "words")
         pop = brain.areas[sensor.area].layers["L23"]["E"]
-        if "pair_memory" in brain.areas:
+        if getattr(brain.cfg, "pair_ca3", False) and "ca3" in brain.circuits \
+                and getattr(brain.circuits["ca3"], "words", None) is not None:
+            # Память пар на CA3 (brain/word_ca3.py): прибор читает пирамидные CA3, как клетки понятий у Quiroga.
+            mem = brain.areas["ca3"].E
+            self.cells = torch.arange(mem.start, mem.stop, device=brain.device)
+        elif "pair_memory" in brain.areas:
             # С памятью пар (упрощение вместо гиппокампа, ISSUES 61) прибор читает её клетки E — как клетки понятий
             # медиальной височной доли у Quiroga. L2/3 коры отвечает на любое слово широким пятном: отобранные там
             # клетки стреляли на 55–75% после чужих слов, фон прибора раздувался, ничего не печаталось (2026-12-16).

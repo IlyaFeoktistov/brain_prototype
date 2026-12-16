@@ -43,6 +43,7 @@ def main(o: dict) -> None:
     life = WordsLife(mind)
     life.vocab.clear()
     from brain.server import Murmur
+    from brain.server import Murmur
     seen: dict = {}
     orig = Murmur.read
 
@@ -60,11 +61,31 @@ def main(o: dict) -> None:
 
     Murmur.read = spy
 
+    from brain.lkd_memory import word_tiles
+    l23 = word_tiles(b, "L23")
+    if o.get("far") == "1":
+        # Шаг 3 (память → кора): пары на далёких плитках (сетка 6×6): кошка 0, собака 1, мяукает 14, лает 20.
+        for k, w in enumerate(["кошка", "собака", "рыба"] + [f"_{i}" for i in range(11)] + ["мяукает"]
+                              + [f"_{i}" for i in range(11, 16)] + ["лает"]):
+            life._word(w)
+    cortex: dict = {}
+    orig_read = Murmur.read
+
+    def spy2(self, rates, ms):
+        for w in self.pick:
+            cortex.setdefault(w, []).append(float(rates[l23[w]].mean()))
+        return spy(self, rates, ms)
+
+    Murmur.read = spy2
+
     def tell(text):
+        cortex.clear()
         seen.clear()
         out = life.reply(text).split("\n")
         diag = " | ".join(f"{life.vocab[w]} z{z:+.1f} доля {x:.2f} (фон {m:.2f})" for w, (z, x, m) in sorted(seen.items()))
-        print(f"> {text}\n" + "\n".join(x for x in out if x.startswith("ответ")) + f"\n  прибор: {diag}", flush=True)
+        ctx = " | ".join(f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(cortex.items()) if not life.vocab[w].startswith("_"))
+        print(f"> {text}\n" + "\n".join(x for x in out if x.startswith("ответ")) + f"\n  прибор: {diag}"
+              + f"\n  кора L2/3 плиток в ответе, Гц: {ctx}", flush=True)
     b.plasticity = False
     for w in ("кошка", "мяукает", "собака", "лает", "рыба"):
         tell(w)                                          # отпечатки слов для прибора, до учёбы

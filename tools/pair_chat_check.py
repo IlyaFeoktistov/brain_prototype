@@ -27,7 +27,8 @@ def main(o: dict) -> None:
     cfg.organs, cfg.seed, cfg.circuit_fp32 = ("words",), int(o.get("seed", 1)), True
     ca3 = o.get("mem") == "ca3"                              # память пар на CA3 Kopsick (brain/word_ca3.py)
     bg = o.get("bg") == "1"                                # каналы BG — слова (шаг 4, cfg.bg_words)
-    flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3, "bg_words": bg})
+    flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3, "bg_words": bg,
+                          "bg_hippo": bg and o.get("hippo") == "1"})
     cfg.pair_memory_gain = float(o.get("gain", cfg.pair_memory_gain))
     cfg.pair_ca3_gain = float(o.get("ca3_gain", cfg.pair_ca3_gain))
     if o.get("only"):

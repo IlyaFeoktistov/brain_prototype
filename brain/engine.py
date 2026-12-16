@@ -3149,8 +3149,15 @@ class SpikingBrain:
 
                     tiles = word_tiles(self, "L23")
                     net = dict(net, channels=len(tiles))
+                hippo = None
+                ca3 = self.circuits.get("ca3")
+                if tiles is not None and getattr(self.cfg, "bg_hippo", False) and getattr(ca3, "words", None) is not None:
+                    # Гиппокамп → стриатум: образ слова CA3 на вход D1 своего канала (brain/bg_pfc.py).
+                    hippo = [m + ca3.first for m in ca3.words.members]
                 c = LindahlZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex,
-                                vta_cells, anatomy.RATES_HZ["vta"], word_tiles=tiles)
+                                vta_cells, anatomy.RATES_HZ["vta"], word_tiles=tiles, hippo_words=hippo)
+                if hippo is not None:
+                    print(f"BG: вход C1 канала — кора / гиппокамп {c.cortex_k['C1']} клеток", flush=True)
             else:
                 c = circuit.TypedCircuit(net, area, self.cfg.dt_ms, self.device, self.generator,
                                          compact, capacity=self.cfg.event_capacity)

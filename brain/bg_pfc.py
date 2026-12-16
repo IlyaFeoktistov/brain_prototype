@@ -167,7 +167,8 @@ class LindahlZone:
 
     def __init__(self, net: dict, area, dt: float, device: torch.device, generator: torch.Generator,
                  cortex_cells: torch.Tensor, vta_cells: torch.Tensor | None = None, vta_rest_hz: float = 4.5,
-                 word_tiles: list[torch.Tensor] | None = None):
+                 word_tiles: list[torch.Tensor] | None = None, hippo_words: list[torch.Tensor] | None = None,
+                 hippo_share: float = 0.25, hippo_rest_hz: float = 0.42):
         self.area, self.device, self.dt = area, device, dt
         self.substeps = round(dt / DT)
         if abs(self.substeps * DT - dt) > 1e-9:
@@ -208,6 +209,19 @@ class LindahlZone:
             pool = torch.cat([pool] + tiles)
             sizes = torch.tensor([len(t) for t in tiles])
             tile_off = base + torch.cumsum(sizes, 0) - sizes
+        # Гиппокамп → стриатум (cfg.bg_hippo): субикулум/CA1 → прилежащее ядро (Britt et al. 2012,
+        # https://doi.org/10.1016/j.neuron.2012.09.040, мышь), сильнее на D1 (MacAskill et al. 2012,
+        # https://doi.org/10.1038/nn.3269, мышь) [сверить по статье]. Упрощение: образ слова CA3 прямо (без CA1 и
+        # субикулума) и в стриатум ПФК-петли (не в отдельное вентральное). Доля входа C1 канала в покое —
+        # hippo_share [оценка: у прилежащего ядра 4 главных возбуждающих входа — ПФК, гиппокамп, миндалина,
+        # таламус]; кора даёт остальное — покой входа как у авторов.
+        hip_off = None
+        if hippo_words is not None and tile_off is not None:
+            hw = [t.cpu() for t in hippo_words]
+            base = len(pool)
+            pool = torch.cat([pool] + hw)
+            hsizes = torch.tensor([len(t) for t in hw])
+            hip_off = base + torch.cumsum(hsizes, 0) - hsizes
         self.cortex_k = {}
         in_cells, in_idx, pool_index = [], [], []
         for p in CORTEX_INPUTS:
@@ -216,7 +230,14 @@ class LindahlZone:
             self.cortex_k[p] = k
             if tile_off is not None and p in ("C1", "C2"):
                 ch = torch.arange(z - a) % n_ch
+                if hip_off is not None and p == "C1":
+                    k = max(1, round((1.0 - hippo_share) * mean_rate(par["node"][p]) / rest_hz))
+                    kh = max(1, round(hippo_share * mean_rate(par["node"][p]) / hippo_rest_hz))
+                    self.cortex_k[p] = (k, kh)
                 pick = tile_off[ch][:, None] + (torch.rand(z - a, k, generator=g) * sizes[ch][:, None]).long()
+                if hip_off is not None and p == "C1":
+                    pick = torch.cat([pick, hip_off[ch][:, None]
+                                      + (torch.rand(z - a, kh, generator=g) * hsizes[ch][:, None]).long()], 1)
             else:
                 pick = torch.randint(0, len(pool) if tile_off is None else int(tile_off[0]), (z - a, k), generator=g)
             in_cells.append(pool[pick])

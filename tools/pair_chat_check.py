@@ -75,6 +75,8 @@ def main(o: dict) -> None:
     if ca3:
         cc = b.circuits["ca3"]
         zm, m0 = cc.words, cc.first
+        if o.get("norm") == "0":
+            cc.normalize = None                          # без нормировки клетки (у авторов — одна, перед вызовом)
     else:
         zm = b.circuits["pair_memory"]
         m0 = zm.area.E.start

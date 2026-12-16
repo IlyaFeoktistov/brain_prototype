@@ -12,6 +12,8 @@ from __future__ import annotations
 import sys
 import time
 
+import torch
+
 from brain import flags
 from brain.config import BrainConfig
 from brain.develop import develop
@@ -24,7 +26,8 @@ def main(o: dict) -> None:
     cfg = BrainConfig()
     cfg.organs, cfg.seed, cfg.circuit_fp32 = ("words",), int(o.get("seed", 1)), True
     ca3 = o.get("mem") == "ca3"                              # память пар на CA3 Kopsick (brain/word_ca3.py)
-    flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3})
+    bg = o.get("bg") == "1"                                # каналы BG — слова (шаг 4, cfg.bg_words)
+    flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3, "bg_words": bg})
     cfg.pair_memory_gain = float(o.get("gain", cfg.pair_memory_gain))
     cfg.pair_ca3_gain = float(o.get("ca3_gain", cfg.pair_ca3_gain))
     if o.get("only"):
@@ -72,6 +75,11 @@ def main(o: dict) -> None:
             life._word(w)
     cortex: dict = {}
     memr: dict = {}
+    snr: dict = {}
+    if bg:
+        snr0, n_snr = b.areas["bg_pfc"].E.start, b.areas["bg_pfc"].E.size
+        n_ch = len(l23)
+        print(f"BG: {n_ch} каналов, SNr {n_snr} клеток (~{n_snr // n_ch} на канал)", flush=True)
     if ca3:
         cc = b.circuits["ca3"]
         zm, m0 = cc.words, cc.first
@@ -86,6 +94,8 @@ def main(o: dict) -> None:
         for w in self.pick:
             cortex.setdefault(w, []).append(float(rates[l23[w]].mean()))
             memr.setdefault(w, []).append(float(rates[m0 + zm.members[w]].mean()))
+            if bg:
+                snr.setdefault(w, []).append(float(rates[snr0 + torch.arange(w, n_snr, n_ch, device=rates.device)].mean()))
         return spy(self, rates, ms)
 
     Murmur.read = spy2
@@ -93,6 +103,7 @@ def main(o: dict) -> None:
     def tell(text):
         cortex.clear()
         memr.clear()
+        snr.clear()
         seen.clear()
         out = life.reply(text).split("\n")
         diag = " | ".join(f"{life.vocab[w]} z{z:+.1f} доля {x:.2f} (фон {m:.2f})" for w, (z, x, m) in sorted(seen.items()))
@@ -100,7 +111,10 @@ def main(o: dict) -> None:
         print(f"> {text}\n" + "\n".join(x for x in out if x.startswith("ответ")) + f"\n  прибор: {diag}"
               + f"\n  кора L2/3 плиток в ответе, Гц: {ctx}"
               + "\n  ансамбли памяти в ответе, Гц: " + " | ".join(
-                  f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(memr.items()) if not life.vocab[w].startswith("_")),
+                  f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(memr.items()) if not life.vocab[w].startswith("_"))
+              + ("\n  SNr каналов слов в ответе, Гц: " + " | ".join(
+                  f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(snr.items()) if not life.vocab[w].startswith("_"))
+                 if bg else ""),
               flush=True)
     b.plasticity = False
     for w in ("кошка", "мяукает", "собака", "лает", "рыба"):

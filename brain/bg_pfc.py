@@ -166,7 +166,8 @@ class LindahlZone:
     """
 
     def __init__(self, net: dict, area, dt: float, device: torch.device, generator: torch.Generator,
-                 cortex_cells: torch.Tensor, vta_cells: torch.Tensor | None = None, vta_rest_hz: float = 4.5):
+                 cortex_cells: torch.Tensor, vta_cells: torch.Tensor | None = None, vta_rest_hz: float = 4.5,
+                 word_tiles: list[torch.Tensor] | None = None):
         self.area, self.device, self.dt = area, device, dt
         self.substeps = round(dt / DT)
         if abs(self.substeps * DT - dt) > 1e-9:
@@ -194,13 +195,30 @@ class LindahlZone:
         g = torch.Generator().manual_seed(seed + 1)
         self.cortex_rest_hz = rest_hz = float(net["cortex_rest_hz"])
         pool = cortex_cells.cpu()
+        # Каналы слов (cfg.bg_words): вход C1/C2 канала — клетки L2/3 плитки своего слова (кортикостриарная
+        # проекция топографична: Selemon & Goldman-Rakic 1985, обезьяна); вход i идёт в MSN i, канал MSN i — i mod n
+        # (наборы авторов, lindahl_net._sets). Пул — плитки подряд после общего пула.
+        tile_off = None
+        if word_tiles is not None:
+            tiles = [t.cpu() for t in word_tiles]
+            n_ch = int(net["channels"])
+            if len(tiles) != n_ch:
+                raise ValueError(f"BG Lindahl: каналов {n_ch}, плиток слов {len(tiles)}")
+            base = len(pool)
+            pool = torch.cat([pool] + tiles)
+            sizes = torch.tensor([len(t) for t in tiles])
+            tile_off = base + torch.cumsum(sizes, 0) - sizes
         self.cortex_k = {}
         in_cells, in_idx, pool_index = [], [], []
         for p in CORTEX_INPUTS:
             a, z = n.in_off[p]
             k = max(1, round(mean_rate(par["node"][p]) / rest_hz))
             self.cortex_k[p] = k
-            pick = torch.randint(0, len(pool), (z - a, k), generator=g)
+            if tile_off is not None and p in ("C1", "C2"):
+                ch = torch.arange(z - a) % n_ch
+                pick = tile_off[ch][:, None] + (torch.rand(z - a, k, generator=g) * sizes[ch][:, None]).long()
+            else:
+                pick = torch.randint(0, len(pool) if tile_off is None else int(tile_off[0]), (z - a, k), generator=g)
             in_cells.append(pool[pick])
             pool_index.append(pick)
             in_idx.append(torch.arange(a, z) - n.N)

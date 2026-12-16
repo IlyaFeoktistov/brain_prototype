@@ -3141,8 +3141,16 @@ class SpikingBrain:
 
                 vta = self.areas.get("vta")
                 vta_cells = torch.arange(vta.E.start, vta.E.start + vta.E.size, device=self.device) if vta else None
+                tiles = None
+                if getattr(self.cfg, "bg_words", False) and any(x.name == "words" and x.area in self.areas
+                                                                 for x in self.cfg.sensors()):
+                    # Каналы BG — слова (упрощение стыка, ISSUES 58): вход C1/C2 канала — L2/3 плитки слова.
+                    from brain.lkd_memory import word_tiles
+
+                    tiles = word_tiles(self, "L23")
+                    net = dict(net, channels=len(tiles))
                 c = LindahlZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex,
-                                vta_cells, anatomy.RATES_HZ["vta"])
+                                vta_cells, anatomy.RATES_HZ["vta"], word_tiles=tiles)
             else:
                 c = circuit.TypedCircuit(net, area, self.cfg.dt_ms, self.device, self.generator,
                                          compact, capacity=self.cfg.event_capacity)

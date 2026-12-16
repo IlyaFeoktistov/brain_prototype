@@ -7,13 +7,18 @@
 
 Стык с мозгом (своё, не из статьи — [подобрано], ISSUES 61):
   - ансамбль слова — клетки E зоны, каждая с вероятностью 0.05 на слово (как ансамбли авторов);
-  - вход — K_IN клеток L4 E ассоциативной коры с плиток своих слов (порт слов, engine wiring="words"); спайк входа
-    — как внешний вход авторов (JEX), K_IN подобран так, чтобы звучащее слово (~30 Гц клеток плитки) давало
-    ансамблю ~+6 кГц — как стимул протокола авторов (+8 кГц);
+  - вход — как стимул авторов: прибавка к частоте пуассоновского внешнего входа клетки (rx += кГц, по JEX).
+    От плитки L4 каждого своего слова у клетки K_IN входов; прибавка — K_IN × частота плитки (сглажена TAU_IN).
+    Звучащее слово (плитка ~30 Гц, замер 2026-12-16) даёт +8 кГц — стимул протокола авторов, покой
+    (0–2.6 Гц) — +0–0.7 кГц. Не сами спайки L4: в малом мозге на плитку 2–15 клеток, и 200 входов повторяли одну
+    клетку ~25 раз — её спайк бил по всему ансамблю разом, зона перегревалась (E 11, I 100 Гц против 1.6 / 2.5 у
+    авторов; ISSUES 61). В коре вход ансамбля собирают тысячи независимых клеток — пуассон по частоте плитки;
   - выход — клетки L2/3 E плитки слова получают K_OUT спайков-входов от клеток его ансамбля по PSP_OUT мВ;
   - пластичность — когда у мозга включена пластичность (follow_brain); нормировка входов E → E — каждые 20 мс вне
     графа шага (advance_clock).
-Шаг 0.1 мс — 5 подшагов на шаг мозга, плотными операциями фиксированной формы (шаг записывается в граф CUDA).
+Шаг 0.1 мс — 5 подшагов на шаг мозга, плотными операциями фиксированной формы (шаг записывается в граф CUDA:
+состояние обновляется только на месте — copy_/+=; присваивание нового тензора граф не видит, при повторе он читает
+застывшее состояние записи — так было до 2026-12-16: I зоны ~100 Гц в мозге при 2.5 у авторов).
 Отличия от sim.jl: внешний пуассон — число приходов за подшаг (тот же процесс); пластичность шага — после спайков
 шага всеми клетками сразу (у авторов — по очереди клеток в шаге); границы весов — после суммы правок шага.
 """
@@ -40,9 +45,13 @@ DT, VPEAK, DTNORM = 0.1, 20.0, 20.0
 PMEMBER = 0.05
 
 # Стык с мозгом [подобрано, ISSUES 61]
-K_IN = 200          # входов от клеток L4 своих слов: слово ~30 Гц × 200 ≈ 6 кГц ≈ стимул авторов (+8 кГц)
+K_IN = 267          # входов от плитки L4 каждого своего слова: слово ~30 Гц × 267 = 8 кГц — стимул авторов (sim.jl
+                    # стимул +8 кГц даёт ансамблю 33 Гц; при делении 200 входов между словами клетки было +2.8 кГц,
+                    # ансамбль ~11 Гц — Clopath не учит, 2026-12-16)
 K_OUT = 40          # входов у клетки L2/3 плитки от её ансамбля
 PSP_OUT = 0.4       # мВ на вход (E → E L2/3 человека 0.37 мВ, Campagnola et al. 2022)
+K_SPK, K_LTP = 64, 640   # запас спайков и клеток с LTP на подшаг 0.1 мс (покой ~1 спайк, LTP ~60–100; при паре слов LTP > 256 — 41 тыс. потерь за учёбу; переполнение — self.dropped)
+TAU_IN = 20.0       # мс, сглаживание частоты плитки L4 [подобрано: порядок длительности слова 200 мс ≫ τ ≫ шаг]
 
 
 class LKDZone:
@@ -74,22 +83,18 @@ class LKDZone:
         self.e_syn = (idx < NE).float()
         self.jx = torch.where(self.e_dyn, JEX, JIX)
         self.rx = torch.where(self.e_dyn, REX, RIX).float()
-        # Ансамбли слов и вход: клетка E — член слова с вероятностью 0.05; входы — случайные клетки L4 плиток её слов.
+        # Ансамбли слов и вход: клетка E — член слова с вероятностью 0.05; от каждого своего слова — K_IN входов.
         n_words = len(word_l4)
         member = torch.rand(n_words, NE, generator=g) < PMEMBER
         self.members = [member[w].nonzero().squeeze(1).to(device) for w in range(n_words)]
-        src = torch.full((NE, K_IN), -1, dtype=torch.long)
-        for c in range(NE):
-            ws = member[:, c].nonzero().squeeze(1)
-            if len(ws) == 0:
-                continue
-            pick_w = ws[torch.randint(0, len(ws), (K_IN,), generator=g)]
-            for j, w in enumerate(pick_w.tolist()):
-                pool = word_l4[w]
-                src[c, j] = int(pool[torch.randint(0, len(pool), (1,), generator=g)])
-        keep = src >= 0
-        self.in_post = torch.arange(NE)[:, None].expand(NE, K_IN)[keep].to(device)
-        self.in_pre = src[keep].to(device)
+        # Число входов клетки от каждого слова и плитки L4 (частота плитки = спайки / клеток / шаг).
+        cnt = member.t().float() * K_IN                         # полный стимул от каждого своего слова
+        self.in_count = cnt.to(device)                          # [NE, слов]
+        self.tile_cells = torch.cat([t.cpu() for t in word_l4]).to(device)
+        self.tile_of = torch.cat([torch.full((len(t),), w) for w, t in enumerate(word_l4)]).to(device)
+        self.tile_n = torch.tensor([max(len(t), 1) for t in word_l4], dtype=torch.float32, device=device)
+        self.tile_rate = torch.zeros(n_words, device=device)    # кГц на клетку плитки, сглаженная
+        self.extra = torch.zeros(n, device=device)              # прибавка к rx, кГц
         # Выход: у клетки L2/3 плитки слова K_OUT входов от членов его ансамбля.
         outs_src, outs_dst = [], []
         for w in range(n_words):
@@ -115,7 +120,7 @@ class LKDZone:
         self.xer, self.xed, self.xir, self.xid = z(), z(), z(), z()
         self.inE, self.inI = z(), z()
         self.ytr, self.u, self.vv, self.x = z(), z(), z(), z()
-        self.dropped = torch.zeros(1, device=device)
+        self.dropped = torch.zeros(2, device=device)            # переполнение запаса: [спайки, LTP]
         self.plastic = True
         self._norm_ms = 0.0
 
@@ -127,21 +132,21 @@ class LKDZone:
     def learning(self, on: bool) -> None:
         self.plastic = bool(on)
 
-    def _substep(self, ext: torch.Tensor) -> torch.Tensor:
+    def _substep(self) -> torch.Tensor:
         e = self.e_dyn
-        arrivals = torch.poisson(self.rx * DT)
-        self.inE += arrivals * self.jx + ext
+        arrivals = torch.poisson((self.rx + self.extra) * DT)
+        self.inE += arrivals * self.jx
         self.xer += -DT * self.xer / TAUER + self.inE
         self.xed += -DT * self.xed / TAUED + self.inE
         self.xir += -DT * self.xir / TAUIR + self.inI
         self.xid += -DT * self.xid / TAUID + self.inI
         v = self.v
         self.ytr -= DT * self.ytr / TAUY
-        self.vth = torch.where(e, self.vth + DT * (VTH0 - self.vth) / TAUTH, self.vth)
-        self.wad = torch.where(e, self.wad + DT * (AW * (v - VLEAKE) - self.wad) / TAUW, self.wad)
-        self.u = torch.where(e, self.u + DT * (v - self.u) / TAUU, self.u)
-        self.vv = torch.where(e, self.vv + DT * (v - self.vv) / TAUV, self.vv)
-        self.x = torch.where(e, self.x - DT * self.x / TAUX, self.x)
+        self.vth.copy_(torch.where(e, self.vth + DT * (VTH0 - self.vth) / TAUTH, self.vth))
+        self.wad.copy_(torch.where(e, self.wad + DT * (AW * (v - VLEAKE) - self.wad) / TAUW, self.wad))
+        self.u.copy_(torch.where(e, self.u + DT * (v - self.u) / TAUU, self.u))
+        self.vv.copy_(torch.where(e, self.vv + DT * (v - self.vv) / TAUV, self.vv))
+        self.x.copy_(torch.where(e, self.x - DT * self.x / TAUX, self.x))
         free = self.ref <= 0
         ge = (self.xed - self.xer) / (TAUED - TAUER)
         gi = (self.xid - self.xir) / (TAUID - TAUIR)
@@ -150,40 +155,54 @@ class LKDZone:
         dvi = (VLEAKI - v) / TAUI + syn
         v = torch.where(free, v + DT * torch.where(e, dve, dvi), v)
         spk = free & torch.where(e, v > VPEAK, v > VTH0)
-        self.wad = torch.where(spk & e, self.wad + BW, self.wad)
-        self.v = torch.where(spk, torch.full_like(v, VRE), v)
-        self.ref = torch.where(spk, torch.full_like(v, TAUREF), self.ref - DT)
+        self.wad.copy_(torch.where(spk & e, self.wad + BW, self.wad))
+        self.v.copy_(torch.where(spk, torch.full_like(v, VRE), v))
+        self.ref.copy_(torch.where(spk, torch.full_like(v, TAUREF), self.ref - DT))
         sf = spk.float()
         self.ytr += sf
-        self.x = torch.where(spk & e, self.x + 1.0 / TAUX, self.x)
-        self.vth = torch.where(spk & e, torch.full_like(v, VTH0 + ATH), self.vth)
+        self.x.copy_(torch.where(spk & e, self.x + 1.0 / TAUX, self.x))
+        self.vth.copy_(torch.where(spk & e, torch.full_like(v, VTH0 + ATH), self.vth))
         W = self.W
-        exc = sf * self.e_syn
-        inh = sf - exc
-        self.inE = exc @ W
-        self.inI = inh @ W
+        # Только строки/столбцы выстреливших клеток — как sim.jl (цикл по спайкам); запас K_SPK фиксирован ради графа.
+        val, idx = torch.topk(sf, K_SPK)
+        on = val > 0
+        self.dropped[0] += (sf.sum() - on.sum()).clamp(min=0)
+        is_e = idx < NE
+        rows = W[idx]
+        self.inE.copy_((rows * (on & is_e).float()[:, None]).sum(0))
+        self.inI.copy_((rows * (on & ~is_e).float()[:, None]).sum(0))
         if self.plastic:
-            se = (sf * e.float())[:NE]
-            si = inh[NE:]
-            m_ie = self.mask[NE:, :NE]
-            blk = W[NE:, :NE]
-            blk += ETA * (self.ytr[NE:, None] * se[None, :] + si[:, None] * (self.ytr[None, :NE] - 2 * R0 * TAUY))
-            W[NE:, :NE] = blk.clamp(JEIMIN, JEIMAX) * m_ie
+            on_e = (on & is_e & e[idx]).float()
+            on_i = (on & ~is_e).float()
+            pre_e = idx.clamp(max=NE - 1)
+            pre_i = idx.clamp(min=NE)
+            # Vogels: спайк E (после) — столбец от I растёт на ytr(I); спайк I (до) — строка к E на ytr(E) − 2 r0 τy.
+            col = W[NE:, pre_e] + ETA * self.ytr[NE:, None] * on_e[None, :]
+            W[NE:, pre_e] = torch.where(on_e[None, :] > 0, col.clamp(JEIMIN, JEIMAX) * self.mask[NE:, pre_e], W[NE:, pre_e])
+            row = W[pre_i, :NE] + ETA * on_i[:, None] * (self.ytr[None, :NE] - 2 * R0 * TAUY)
+            W[pre_i, :NE] = torch.where(on_i[:, None] > 0, row.clamp(JEIMIN, JEIMAX) * self.mask[pre_i, :NE], W[pre_i, :NE])
+            # Clopath: LTD — строка выстрелившей E (до); LTP — столбцы E (после) выше порогов v и v̄.
+            ltd = ALTD * (self.u[:NE] - THLTD).clamp(min=0.0)
+            row = W[pre_e, :NE] - on_e[:, None] * ltd[None, :]
+            W[pre_e, :NE] = torch.where(on_e[:, None] > 0, row.clamp(JEEMIN, JEEMAX) * self.mask[pre_e, :NE], W[pre_e, :NE])
             gain = DT * ALTP * (self.v[:NE] - THLTP) * (self.vv[:NE] - THLTD)
             gain = gain * (e[:NE] & (self.v[:NE] > THLTP) & (self.vv[:NE] > THLTD)).float()
-            ltd = ALTD * (self.u[:NE] - THLTD).clamp(min=0.0)
-            ee = W[:NE, :NE] - se[:, None] * ltd[None, :] + self.x[:NE, None] * gain[None, :]
-            W[:NE, :NE] = ee.clamp(JEEMIN, JEEMAX) * self.mask[:NE, :NE]
+            gv, post = torch.topk(gain, K_LTP)
+            self.dropped[1] += ((gain > 0).sum() - (gv > 0).sum()).clamp(min=0)
+            col = W[:NE, post] + self.x[:NE, None] * gv[None, :]
+            W[:NE, post] = torch.where(gv[None, :] > 0, col.clamp(JEEMIN, JEEMAX) * self.mask[:NE, post], W[:NE, post])
         return spk
 
     def step(self, inp: torch.Tensor, own: torch.Tensor, spikes: torch.Tensor):
-        """Шаг мозга: вход — спайки клеток L4 слов прошлого шага (в первом подшаге); выход — v и спайки зоны."""
+        """Шаг мозга: вход — частота плиток L4 слов (прибавка к пуассону, как стимул авторов); выход — v и спайки."""
 
-        ext = torch.zeros(self.n, device=self.device)
-        ext[:NE].index_add_(0, self.in_post, spikes[self.in_pre].float() * JEX)
+        now = torch.zeros_like(self.tile_rate).index_add_(0, self.tile_of, spikes[self.tile_cells].float())
+        now = now / self.tile_n / self.dt                       # кГц
+        self.tile_rate += (now - self.tile_rate) * (self.dt / TAU_IN)
+        self.extra[:NE] = self.in_count @ self.tile_rate
         fired = torch.zeros(self.n, dtype=torch.bool, device=self.device)
-        for k in range(self.substeps):
-            fired |= self._substep(ext if k == 0 else torch.zeros_like(ext))
+        for _ in range(self.substeps):
+            fired |= self._substep()
         # Выход в кору: вход клеток L2/3 плиток на следующий шаг мозга (engine.circuit_drive).
         self.drive_buf.zero_()
         self.drive_buf.index_add_(0, self.out_dst, fired[self.out_src].float() * self.out_w)
@@ -205,7 +224,7 @@ class LKDZone:
 
     def state_dict(self) -> dict:
         return {k: getattr(self, k).clone() for k in ("W", "v", "vth", "wad", "ref", "xer", "xed", "xir", "xid",
-                                                       "inE", "inI", "ytr", "u", "vv", "x")}
+                                                       "inE", "inI", "ytr", "u", "vv", "x", "tile_rate")}
 
     def load_state_dict(self, state: dict) -> None:
         for k, val in state.items():

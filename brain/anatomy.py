@@ -1232,6 +1232,15 @@ def area_sizes(cfg) -> dict[str, int]:
     https://doi.org/10.1038/nature18933].
     """
 
+    if getattr(cfg, "only_areas", ()):
+        # Мозг из выбранных зон: каждая зона — того же размера, что в целом мозге того же cfg.size (стык тот же).
+        from dataclasses import replace as _replace
+
+        full = _replace(cfg, only_areas=(), areas=(), pathways=())
+        apply(full)
+        sizes = area_sizes(full)
+        return {a.name: sizes[a.name] for a in cfg.areas}
+
     total = cfg.total_neurons
     every = sum(a.share for a in cfg.areas) or 1.0
     out = {}

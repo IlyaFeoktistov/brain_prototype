@@ -3,7 +3,7 @@
 учитель пишет пары «кошка мяукает», «собака лает» (слова по очереди, как в чате), затем спрашивает «кошка»,
 «собака» и невыученное слово — печатается, что всплыло после реплики (прибор Murmur).
 
-    PYTHONPATH=. .venv/bin/python tools/pair_chat_check.py [reps=6] [develop=5] [seed=1] [gain=1] [pair1=кошка+мяукает]
+    PYTHONPATH=. .venv/bin/python tools/pair_chat_check.py [reps=6] [develop=5] [seed=1] [gain=3] [pair1=кошка+мяукает] [only=association,pair_memory]
 «+» — слова разом (учитель показывает два сразу); «кошка мяукает» — по очереди, как обычная фраза.
 """
 
@@ -24,14 +24,22 @@ def main(o: dict) -> None:
     cfg = BrainConfig()
     cfg.organs, cfg.seed, cfg.circuit_fp32 = ("words",), int(o.get("seed", 1)), True
     flags.configure(cfg, {"small_columns": True, "pair_memory": True})
-    cfg.pair_memory_gain = float(o.get("gain", 1))
+    cfg.pair_memory_gain = float(o.get("gain", cfg.pair_memory_gain))
+    if o.get("only"):
+        cfg.only_areas = tuple(o["only"].split(","))         # мозг из зон цепи (ROADMAP «Порядок сборки»)
     cfg.size = "81000"
     cfg.event_overflow = "warn"
     cfg.save_path = f"runs/pair_chat_s{cfg.seed}.pt"
     mind = Mind(cfg)
     mind.cfg.autosave = False
     b = mind.brain
+    print(f"собран: {b.n:,} нейронов, зоны {', '.join(b.areas)} [{time.time() - t0:.0f} с]", flush=True)
     develop(mind, float(o.get("develop", 5)))
+    if o.get("rest_only") == "1":
+        r = b.observe(3000.0, None)
+        for name, a in b.areas.items():
+            print(f"  покой {name}: E {float(r[a.E.slice].mean()):.2f} Гц", flush=True)
+        return
     life = WordsLife(mind)
     life.vocab.clear()
     from brain.server import Murmur
@@ -42,7 +50,8 @@ def main(o: dict) -> None:
         # Диагностика прибора: максимум z и доли клеток каждого слова за ответ.
         for w, idx in self.pick.items():
             x = float((rates[self.cells][idx] * ms / 1000.0 >= 1.0).float().mean())
-            sd = max(self.var[w], 1e-6) ** 0.5
+            p_ = min(max(self.mean[w], 1.0 / self.CELLS), 1.0 - 1.0 / self.CELLS)
+            sd = (p_ * (1.0 - p_) / len(idx)) ** 0.5
             z = (x - self.mean[w]) / sd if self.lived[w] >= 3 * self.BASE_MS / 10 else float("nan")
             old = seen.get(w, (-1e9, 0.0, 0.0))
             if z == z and z > old[0]:
@@ -76,6 +85,15 @@ def main(o: dict) -> None:
     print(f"--- после учёбы (потеряно спайки/LTP {int(z.dropped)}/{int(z.stdp_dropped)}) [{time.time() - t0:.0f} с]", flush=True)
     for q in ("кошка", "собака", "рыба", "кошка", "собака"):
         tell(q)
+    # Этап 3 «сам вспоминает»: тишина, прибор пишет всплывшее (все слова выше порога за окно 100 мс).
+    quiet = float(o.get("quiet", 20_000))
+    events = []
+    for k in range(int(quiet / 100)):
+        life.live(100.0)
+        if life.murmur.above:
+            events.append((k * 100, tuple(life.murmur.above)))
+    print(f"--- тишина {quiet / 1000:.0f} с: всплыло {len(events)} раз: "
+          + ", ".join(f"{t / 1000:.1f} с {'+'.join(w)}" for t, w in events[:40]), flush=True)
     print(f"[{time.time() - t0:.0f} с]", flush=True)
 
 

@@ -122,7 +122,7 @@ def main(o: dict) -> None:
     ax[0].set_ylabel("Гц ансамбля")
     fig.tight_layout()
     fig.savefig(path.replace(".pt", ".png"), dpi=90)
-    print(f"потеряно (спайки, LTP): {[int(x) for x in z.dropped]} [{time.time() - t0:.0f} с]", flush=True)
+    print(f"потеряно (спайки, LTP): {int(z.dropped)}, {int(z.stdp_dropped)} [{time.time() - t0:.0f} с]", flush=True)
 
 
 if __name__ == "__main__":

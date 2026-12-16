@@ -120,7 +120,8 @@ class LKDZone:
         self.xer, self.xed, self.xir, self.xid = z(), z(), z(), z()
         self.inE, self.inI = z(), z()
         self.ytr, self.u, self.vv, self.x = z(), z(), z(), z()
-        self.dropped = torch.zeros(2, device=device)            # переполнение запаса: [спайки, LTP]
+        self.dropped = torch.zeros(1, device=device)            # переполнение запаса спайков (движок предупреждает)
+        self.stdp_dropped = torch.zeros(1, device=device)       # переполнение запаса LTP (как CA3, circuit.py)
         self.plastic = True
         self._norm_ms = 0.0
 
@@ -166,7 +167,7 @@ class LKDZone:
         # Только строки/столбцы выстреливших клеток — как sim.jl (цикл по спайкам); запас K_SPK фиксирован ради графа.
         val, idx = torch.topk(sf, K_SPK)
         on = val > 0
-        self.dropped[0] += (sf.sum() - on.sum()).clamp(min=0)
+        self.dropped += (sf.sum() - on.sum()).clamp(min=0)
         is_e = idx < NE
         rows = W[idx]
         self.inE.copy_((rows * (on & is_e).float()[:, None]).sum(0))
@@ -188,12 +189,15 @@ class LKDZone:
             gain = DT * ALTP * (self.v[:NE] - THLTP) * (self.vv[:NE] - THLTD)
             gain = gain * (e[:NE] & (self.v[:NE] > THLTP) & (self.vv[:NE] > THLTD)).float()
             gv, post = torch.topk(gain, K_LTP)
-            self.dropped[1] += ((gain > 0).sum() - (gv > 0).sum()).clamp(min=0)
+            self.stdp_dropped += ((gain > 0).sum() - (gv > 0).sum()).clamp(min=0)
             col = W[:NE, post] + self.x[:NE, None] * gv[None, :]
             W[:NE, post] = torch.where(gv[None, :] > 0, col.clamp(JEEMIN, JEEMAX) * self.mask[:NE, post], W[:NE, post])
         return spk
 
+    @torch.compiler.disable
     def step(self, inp: torch.Tensor, own: torch.Tensor, spikes: torch.Tensor):
+        # Вне torch.compile: Triton не собирает слитое ядро шага (PassManager::run failed, 2026-12-16); ядра всё
+        # равно пишутся в граф CUDA шага мозга — скорость как на стенде tools/pair_memory_iso.py.
         """Шаг мозга: вход — частота плиток L4 слов (прибавка к пуассону, как стимул авторов); выход — v и спайки."""
 
         now = torch.zeros_like(self.tile_rate).index_add_(0, self.tile_of, spikes[self.tile_cells].float())

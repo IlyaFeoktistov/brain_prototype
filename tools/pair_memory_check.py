@@ -53,26 +53,22 @@ def main(o: dict) -> None:
             m.learn(w, (rr / 300 - rest)[m.cells])
 
     def probe(tag):
+        ens = lambda r: [float(r[area.E.slice][mm].mean()) for mm in z.members[:4]]
         for w in words:
-            b.observe(1500.0, port.hear(None, 1500.0))
-            for _ in range(3000 // int(WIN) // 10):
-                m.read(b.observe(WIN, port.hear(None, WIN)), WIN)
+            base = ens(b.observe(1500.0, port.hear(None, 1500.0)))
+            during = ens(b.observe(200.0, port.hear(w, 200.0)))
             hits = {}
-            rr = b.observe(200.0, port.hear(w, 200.0))
-            re = r_mem = torch.zeros(len(z.members))
             for _ in range(int(1500 / WIN)):
-                ro = b.observe(WIN, port.hear(None, WIN))
-                got = m.read(ro, WIN)
+                got = m.read(b.observe(WIN, port.hear(None, WIN)), WIN)
                 if got is not None:
                     hits[got[0]] = hits.get(got[0], 0) + 1
-                fired = ro[area.E.slice]
-                r_mem = r_mem + torch.tensor([float(fired[mm].mean()) for mm in z.members[:4]] + [0.0] * (len(z.members) - 4)).float()
-            print(f"  {tag}: слово {w + 1} → всплыло {hits or '—'}; ансамбли памяти 1–4 после слова, Гц: "
-                  + " ".join(f"{float(x) / (1500 / WIN):.1f}" for x in r_mem[:4]), flush=True)
+            print(f"  {tag}: слово {w + 1} (партнёр {(w ^ 1) + 1}) — ансамбли 1–4 фон → на слове, Гц: "
+                  + ", ".join(f"{k + 1}: {base[k]:.1f}→{during[k]:.1f}" for k in range(4))
+                  + f"; всплыло после {hits or '—'}", flush=True)
 
     probe("до учёбы")
     b.plasticity = True
-    for k in range(int(o.get("reps", 6))):
+    for k in range(int(o.get("reps", 5))):
         for a, c in ((0, 1), (2, 3)):
             b.observe(1000.0, port.hear([a, c], 1000.0))
             b.observe(2000.0, port.hear(None, 2000.0))
@@ -82,7 +78,7 @@ def main(o: dict) -> None:
     mw = lambda a, c: float(W[z.members[a]][:, z.members[c]][W[z.members[a]][:, z.members[c]] > 0].mean())
     print("вес E → E (до 2.86): " + ", ".join(f"{a + 1}→{c + 1} {mw(a, c):.2f}" for a, c in ((0, 1), (1, 0), (0, 2), (2, 3), (0, 3))), flush=True)
     probe("после учёбы")
-    print(f"[{time.time() - t0:.0f} с]", flush=True)
+    print(f"потеряно (спайки, LTP): {int(z.dropped)}, {int(z.stdp_dropped)} [{time.time() - t0:.0f} с]", flush=True)
 
 
 if __name__ == "__main__":

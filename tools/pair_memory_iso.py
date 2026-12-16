@@ -32,6 +32,7 @@ def main(o: dict) -> None:
     l4 = [torch.arange(5000 + 8 * w, 5008 + 8 * w) for w in range(nw)]
     l23 = [torch.arange(30 * w, 30 * w + 20) for w in range(nw)]
     z = LKDZone(_Area(), 0.5, dev, None, l4, l23, torch.full((nb,), 0.05, device=dev), seed)
+    z.learn_gain = float(o.get("gain", 1))
     torch.cuda.manual_seed(seed + 100)
     t0 = time.time()
 
@@ -67,20 +68,20 @@ def main(o: dict) -> None:
         if rec is not None:
             rec += rec_buf
 
-    path = f"runs/pair_memory_iso_s{seed}{'_seq' if o.get('seq') == '1' else ''}.pt"
+    path = f"runs/pair_memory_iso_s{seed}{'_seq' if o.get('seq') == '1' else ''}_g{o.get('gain', '1')}.pt"
     if o.get("load") == "1":
         z.load_state_dict(torch.load(path))
         z.W.copy_(torch.load(path)["W"])
     else:
         z.plastic = False
-        run(10_000.0)
+        run(float(o.get("rest", 10_000)))
         z.plastic = True
         for r in range(int(o.get("reps", 10))):
             for a, c in ((0, 1), (2, 3)):
-                if o.get("seq") == "1":
-                    for _ in range(2):
-                        run(200.0, (a,)); run(200.0, (c,)); run(100.0)
-                    run(3000.0)
+                if o.get("seq") == "1":                       # как реплика чата (WordsLife.reply)
+                    for w in (a, c):
+                        run(300.0); run(200.0, (w,)); run(400.0)
+                    run(1500.0)
                 else:
                     run(1000.0, (a, c)); run(3000.0)
             print(f"повтор {r + 1} [{time.time() - t0:.0f} с]", flush=True)

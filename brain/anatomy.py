@@ -1297,6 +1297,9 @@ def apply(cfg) -> None:
     if unknown:
         raise ValueError(f"нет органа {', '.join(sorted(unknown))}")
     gone = {a for organ, names in ORGAN_AREAS.items() if organ not in cfg.organs for a in names}
+    if cfg.only_areas:
+        # Сборка по одной зоне: всё, кроме перечисленного, — как зоны отсутствующих органов.
+        gone |= {a.name for a in areas(cfg)} - set(cfg.only_areas)
     cfg.areas = [a for a in areas(cfg) if a.name not in gone]
     cfg.pathways = [p for p in pathways(cfg) if p.src.split(":")[0].strip() not in gone
                     and p.dst.split(":")[0].strip() not in gone]

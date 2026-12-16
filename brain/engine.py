@@ -3119,6 +3119,7 @@ class SpikingBrain:
 
                 c = LKDZone(area, self.cfg.dt_ms, self.device, self.generator, word_tiles(self, "L4"),
                             word_tiles(self, "L23"), self.decay_m, self.cfg.seed)
+                c.learn_gain = float(getattr(self.cfg, "pair_memory_gain", 1.0))
             elif net.get("model") == "lindahl":
                 # Префронтальная петля BG Lindahl 2016 (brain/bg_pfc.py): вход — спайки клеток
                 # коры (net["cortex"]) на попугаи входов авторов.

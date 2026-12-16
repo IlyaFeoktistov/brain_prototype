@@ -99,13 +99,21 @@ class Murmur:
         self.vocab = vocab
         sensor = next(x for x in brain.sensors if x.name == "words")
         pop = brain.areas[sensor.area].layers["L23"]["E"]
-        self.cells = slice(pop.start, pop.start + pop.size)
+        if "pair_memory" in brain.areas:
+            # С памятью пар (упрощение вместо гиппокампа, ISSUES 61) прибор читает её клетки E — как клетки понятий
+            # медиальной височной доли у Quiroga. L2/3 коры отвечает на любое слово широким пятном: отобранные там
+            # клетки стреляли на 55–75% после чужих слов, фон прибора раздувался, ничего не печаталось (2026-12-16).
+            mem = brain.areas["pair_memory"].E
+            self.cells = torch.arange(mem.start, mem.stop, device=brain.device)
+        else:
+            self.cells = torch.arange(pop.start, pop.start + pop.size, device=brain.device)
         self.device = brain.device
         self.gains: dict[int, torch.Tensor] = {}          # слово → средняя прибавка клеток L2/3 E к тишине
         self.pick: dict[int, torch.Tensor] = {}           # слово → его CELLS клеток (номера внутри L2/3)
         self.mean: dict[int, float] = {}
         self.var: dict[int, float] = {}
         self.lived: dict[int, float] = {}
+        self.above: list[str] = []
 
     def name(self, w: int) -> str:
         return self.vocab[w] if w < len(self.vocab) else f"слово {w + 1}"
@@ -125,6 +133,7 @@ class Murmur:
     def read(self, rates: torch.Tensor, ms: float):
         """Окно жизни: (слово, выбор — топ-4 [слово, доля его клеток], z) или None."""
 
+        self.above = []
         if not self.pick:
             return None
         fired = (rates[self.cells] * ms / 1000.0 >= 1.0).float()
@@ -141,6 +150,9 @@ class Murmur:
                 self.mean[w] += a * d
                 self.var[w] = (1 - a) * (self.var[w] + a * d * d)
             self.lived[w] += ms
+        # Все слова выше порога за окно (по убыванию z): эхо вопроса сильнее вспомненного — по одному лучшему
+        # партнёр не виден (2026-12-16: «собака» z 6.3, «лает» z 4.0 — печаталось только «собака»).
+        self.above = [self.name(w) for w in sorted(z, key=z.get, reverse=True) if z[w] >= self.Z_SAID]
         if not z:
             return None
         best = max(z, key=z.get)
@@ -199,6 +211,7 @@ class WordsLife:
             self.zones.append((title, cells))
         self.on_murmur = None
         self.murmur = Murmur(self.brain, self.vocab) if self.port is not None else None
+        self.murmur_book: dict[int, tuple[torch.Tensor, int]] = {}
 
     def live(self, ms: float) -> str:
         sensory = self.port.hear(None, ms) if self.port is not None else None
@@ -218,7 +231,7 @@ class WordsLife:
             self.vocab_path.write_text(json.dumps(self.vocab, ensure_ascii=False), encoding="utf-8")
         return self.vocab.index(word)
 
-    def _hear(self, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _hear(self, w: int | list[int]) -> tuple[torch.Tensor, torch.Tensor]:
         """Покой (тишина REST_MS) и ответ в окне чтения, частоты всех клеток."""
 
         b, port = self.brain, self.port
@@ -234,6 +247,13 @@ class WordsLife:
         words = text.lower().split()[: self.MAX_WORDS]
         out = []
         for word in words:
+            if "+" in word:
+                # «кошка+мяукает» — слова звучат разом (учитель показывает два сразу, как ребёнку: видит кошку и
+                # слышит «мяу»); память пар связывает одновременное (ISSUES 61). Отпечатки прибора — по одиночным.
+                ids = [self._word(x) for x in word.split("+") if x]
+                self._hear(ids)
+                out.append(f"«{word}» — слова {', '.join(str(i + 1) for i in ids)} порта разом")
+                continue
             w = self._word(word)
             rest, resp = self._hear(w)
             heard = 1 + max((self.prints.get(t, {}).get(w, (None, 0))[1] for t, _ in self.zones), default=0)
@@ -254,9 +274,12 @@ class WordsLife:
                     guess = "  (узнавание — когда зона слышала хотя бы 2 слова)"
                 old, n = book.get(w, (torch.zeros_like(gain), 0))
                 book[w] = ((old * n + gain) / (n + 1), n + 1)
-                if title == "кора L2/3" and self.murmur is not None:
-                    self.murmur.learn(w, book[w][0])
                 out.append(f"  {title:9s} {r0:5.2f} → {r1:5.2f} Гц{guess}")
+            if self.murmur is not None:
+                gain = (resp - rest)[self.murmur.cells].float()
+                old, n = self.murmur_book.get(w, (torch.zeros_like(gain), 0))
+                self.murmur_book[w] = ((old * n + gain) / (n + 1), n + 1)
+                self.murmur.learn(w, self.murmur_book[w][0])
         if len(text.split()) > self.MAX_WORDS:
             out.append(f"(прозвучали первые {self.MAX_WORDS} слов)")
         if self.murmur is not None and getattr(self.mind.cfg, "murmur", True):
@@ -266,9 +289,10 @@ class WordsLife:
             t = 0.0
             while t < self.ANSWER_MS:
                 r = self.brain.observe(self.ANSWER_WIN, self.port.hear(None, self.ANSWER_WIN))
-                got = self.murmur.read(r, self.ANSWER_WIN)
-                if got is not None and (not said or said[-1] != got[0]):
-                    said.append(got[0])
+                self.murmur.read(r, self.ANSWER_WIN)
+                for word in self.murmur.above:
+                    if word not in said:
+                        said.append(word)
                 t += self.ANSWER_WIN
             out.append("ответ (всплыло после реплики): " + (" ".join(said) if said else "— молчит"))
         return "\n".join(out)

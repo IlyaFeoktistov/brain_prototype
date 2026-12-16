@@ -51,7 +51,22 @@ K_IN = 267          # входов от плитки L4 каждого свое�
 K_OUT = 40          # входов у клетки L2/3 плитки от её ансамбля
 PSP_OUT = 0.4       # мВ на вход (E → E L2/3 человека 0.37 мВ, Campagnola et al. 2022)
 K_SPK, K_LTP = 64, 640   # запас спайков и клеток с LTP на подшаг 0.1 мс (покой ~1 спайк, LTP ~60–100; при паре слов LTP > 256 — 41 тыс. потерь за учёбу; переполнение — self.dropped)
-TAU_IN = 20.0       # мс, сглаживание частоты плитки L4 [подобрано: порядок длительности слова 200 мс ≫ τ ≫ шаг]
+TAU_TRACE = 2000.0  # мс, след слова: вход растёт за TAU_IN, спадает за TAU_TRACE — услышанное держится ~2 с, как
+                    # фонологическая кратковременная память (Baddeley, Thomson & Buchanan 1975, человек,
+                    # https://doi.org/10.1016/S0022-5371(75)80045-4: удерживается то, что проговаривается за ~2 с);
+                    # гиппокамп связывает события в окне секунд (BTSP, Bittner et al. 2017, мышь,
+                    # https://doi.org/10.1126/science.aan3846). При 1 с слова чата (через 0.9 с) почти не
+                    # перекрывались: самосвязи 2.9 → 18, пары — как чужие (стенд ритма чата, 2026-12-16) [упрощение]
+LEARN_GAIN = 1.0    # множитель всех правил (Clopath LTP/LTD, Vogels): ускорение учёбы — гиппокамп связывает пару с 1–2
+                    # раз (BTSP), сеть авторов — за десятки секунд совместной активности; баланс правил и нормировка
+                    # авторов сохраняются [упрощение, ISSUES 61]; у зоны — cfg.pair_memory_gain
+TRACE_ON = 0.015    # кГц: в память идёт только сильный вход (слово ~30 Гц), не шум покоя (1–3 Гц, одиночный спайк
+                    # плитки из 8 клеток — скачок ~6 Гц): без порога след держал шум — ансамбли в покое 10 Гц, а
+                    # прямой шум плитки (267 входов следуют за 9 клетками) качал ансамбль целиком — ложные вспышки в
+                    # покое, прибор не отличал их от вспомненного (2026-12-16). В покое — фон авторов [упрощение]
+HOLD_RATE = 0.03    # кГц: удерживаемое слово — как звучащее (плитка ~30 Гц, замер мозга 2026-12-16)
+TAU_IN = 50.0       # мс, сглаживание частоты плитки L4: пачка T-тока одной клетки (3 спайка) даёт ~7 Гц < TRACE_ON, слово
+                    # 200 мс × 30 Гц — 29 Гц (при 20 мс пачка шума запускала след, 2026-12-16) [подобрано: слово ≫ τ ≫ пачка]
 
 
 class LKDZone:
@@ -94,6 +109,7 @@ class LKDZone:
         self.tile_of = torch.cat([torch.full((len(t),), w) for w, t in enumerate(word_l4)]).to(device)
         self.tile_n = torch.tensor([max(len(t), 1) for t in word_l4], dtype=torch.float32, device=device)
         self.tile_rate = torch.zeros(n_words, device=device)    # кГц на клетку плитки, сглаженная
+        self.trace = torch.zeros(n_words, device=device)        # след слова (TAU_TRACE)
         self.extra = torch.zeros(n, device=device)              # прибавка к rx, кГц
         # Выход: у клетки L2/3 плитки слова K_OUT входов от членов его ансамбля.
         outs_src, outs_dst = [], []
@@ -123,6 +139,7 @@ class LKDZone:
         self.dropped = torch.zeros(1, device=device)            # переполнение запаса спайков (движок предупреждает)
         self.stdp_dropped = torch.zeros(1, device=device)       # переполнение запаса LTP (как CA3, circuit.py)
         self.plastic = True
+        self.learn_gain = LEARN_GAIN
         self._norm_ms = 0.0
 
     @property
@@ -178,15 +195,15 @@ class LKDZone:
             pre_e = idx.clamp(max=NE - 1)
             pre_i = idx.clamp(min=NE)
             # Vogels: спайк E (после) — столбец от I растёт на ytr(I); спайк I (до) — строка к E на ytr(E) − 2 r0 τy.
-            col = W[NE:, pre_e] + ETA * self.ytr[NE:, None] * on_e[None, :]
+            col = W[NE:, pre_e] + self.learn_gain * ETA * self.ytr[NE:, None] * on_e[None, :]
             W[NE:, pre_e] = torch.where(on_e[None, :] > 0, col.clamp(JEIMIN, JEIMAX) * self.mask[NE:, pre_e], W[NE:, pre_e])
-            row = W[pre_i, :NE] + ETA * on_i[:, None] * (self.ytr[None, :NE] - 2 * R0 * TAUY)
+            row = W[pre_i, :NE] + self.learn_gain * ETA * on_i[:, None] * (self.ytr[None, :NE] - 2 * R0 * TAUY)
             W[pre_i, :NE] = torch.where(on_i[:, None] > 0, row.clamp(JEIMIN, JEIMAX) * self.mask[pre_i, :NE], W[pre_i, :NE])
             # Clopath: LTD — строка выстрелившей E (до); LTP — столбцы E (после) выше порогов v и v̄.
-            ltd = ALTD * (self.u[:NE] - THLTD).clamp(min=0.0)
+            ltd = self.learn_gain * ALTD * (self.u[:NE] - THLTD).clamp(min=0.0)
             row = W[pre_e, :NE] - on_e[:, None] * ltd[None, :]
             W[pre_e, :NE] = torch.where(on_e[:, None] > 0, row.clamp(JEEMIN, JEEMAX) * self.mask[pre_e, :NE], W[pre_e, :NE])
-            gain = DT * ALTP * (self.v[:NE] - THLTP) * (self.vv[:NE] - THLTD)
+            gain = self.learn_gain * DT * ALTP * (self.v[:NE] - THLTP) * (self.vv[:NE] - THLTD)
             gain = gain * (e[:NE] & (self.v[:NE] > THLTP) & (self.vv[:NE] > THLTD)).float()
             gv, post = torch.topk(gain, K_LTP)
             self.stdp_dropped += ((gain > 0).sum() - (gv > 0).sum()).clamp(min=0)
@@ -203,7 +220,13 @@ class LKDZone:
         now = torch.zeros_like(self.tile_rate).index_add_(0, self.tile_of, spikes[self.tile_cells].float())
         now = now / self.tile_n / self.dt                       # кГц
         self.tile_rate += (now - self.tile_rate) * (self.dt / TAU_IN)
-        self.extra[:NE] = self.in_count @ self.tile_rate
+        strong = self.tile_rate * (self.tile_rate > TRACE_ON).float()
+        self.trace.copy_(torch.maximum(strong, self.trace * math.exp(-self.dt / TAU_TRACE)))
+        # Удержание: пока след выше порога — полный вход слова, как звучащее (стойкая активность задержки ровная —
+        # Funahashi, Bruce & Goldman-Rakic 1989, обезьяна, ПФК, https://doi.org/10.1152/jn.1989.61.2.331), затем
+        # выкл. С затухающим следом второе слово торможением гасило первое — пара не связывалась (стенд, 2026-12-16).
+        held = (self.trace > TRACE_ON).float() * HOLD_RATE
+        self.extra[:NE] = self.in_count @ torch.maximum(self.tile_rate * (self.tile_rate > TRACE_ON).float(), held)
         fired = torch.zeros(self.n, dtype=torch.bool, device=self.device)
         for _ in range(self.substeps):
             fired |= self._substep()
@@ -228,7 +251,7 @@ class LKDZone:
 
     def state_dict(self) -> dict:
         return {k: getattr(self, k).clone() for k in ("W", "v", "vth", "wad", "ref", "xer", "xed", "xir", "xid",
-                                                       "inE", "inI", "ytr", "u", "vv", "x", "tile_rate")}
+                                                       "inE", "inI", "ytr", "u", "vv", "x", "tile_rate", "trace")}
 
     def load_state_dict(self, state: dict) -> None:
         for k, val in state.items():

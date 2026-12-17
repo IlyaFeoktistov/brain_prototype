@@ -700,6 +700,9 @@ class SpikingBrain:
                 cells = self.areas[src].E.slice
                 self.stp_u_cell[cells] = U
                 self.stp_recover[cells] = dt / tau_rec
+        if getattr(cfg, "speech_out", False) and "thalamus" in self.areas:
+            # Речевой выход: депрессия VA/VLa → моторная кора — подбор (cfg.speech_tc_u).
+            self.stp_u_cell[self.areas["thalamus"].E.slice] = cfg.speech_tc_u
         # Восстановление, ускоряемое кальцием (cfg.nucleus_ca): у клеток этих
         # источников U = p0, постоянного восстановления нет — его считает
         # _step по кальцию (точное решение за шаг, Cimenser & Miller 2014,
@@ -843,6 +846,40 @@ class SpikingBrain:
         y = (cy[:, None] + r * torch.sin(angle)).round().long().clamp(0, pre_rows - 1)
 
         return pre_pop.start + (y * pre_cols + x) % pre_pop.size
+
+    def _word_group(self, pop: Population) -> torch.Tensor:
+        """Слово каждой клетки популяции (cfg.speech_out): у коры со словами — плитка слова на листе
+        (lkd_memory.word_tiles, та же раскладка, что порт слов), у прочих зон — i mod n_слов (каналы BG — наборы
+        авторов slice(k, n, n_sets), группы ядра — так же). Клетка вне плиток (сетка больше числа слов) — −1."""
+
+        from brain.lkd_memory import word_tiles
+
+        sensor = next(x for x in self.sensors if x.name == "words")
+        n = sensor.cols
+        group = torch.arange(pop.size, device=self.device) % n
+        for area in self.areas.values():
+            for L, d in (area.layers or {}).items():
+                if d["E"].start == pop.start and d["E"].size == pop.size:
+                    group = torch.full((pop.size,), -1, dtype=torch.long, device=self.device)
+                    for w, cells in enumerate(word_tiles(self, L, area=area.name)):
+                        group[cells - pop.start] = w
+                    return group
+        return group
+
+    def _word_pre(self, pre_pop: Population, post: Population, k: int) -> torch.Tensor:
+        """Источники пути по словам (PathwaySpec.word_map): k случайных клеток своего слова источника (с повтором,
+        если клеток слова меньше k); клетка-получатель вне слов — k случайных из всего источника."""
+
+        gp, gq = self._word_group(pre_pop), self._word_group(post)
+        pre = self._random_pre(post, k, pre_pop)
+        for w in range(int(gq.max()) + 1):
+            cells = (gp == w).nonzero().squeeze(1)
+            rows = (gq == w).nonzero().squeeze(1)
+            if cells.numel() == 0 or rows.numel() == 0:
+                continue
+            pick = torch.randint(0, cells.numel(), (rows.numel(), k), device=self.device, generator=self.generator)
+            pre[rows] = pre_pop.start + cells[pick]
+        return pre
 
     def _random_pre(self, post: Population, k: int, pre_pop: Population) -> torch.Tensor:
         pre = torch.randint(
@@ -1919,6 +1956,8 @@ class SpikingBrain:
                 proj = None
             # Путь по карте реле (TRN ↔ LGN): входы — ближайшие по месту.
             index = self._lgn_local(self.areas[path.mapped], pre, post, min(k, pre.size)) if path.mapped else None
+            if getattr(path, "word_map", False):
+                index = self._word_pre(pre, post, min(k, pre.size))
             proj = None if path.circuit_synapses else self._connect(
                 path.name or f"{path.src} -> {path.dst}", pre, post, k,
                 weight, plastic=path.plastic, cap=path.cap,
@@ -1926,6 +1965,9 @@ class SpikingBrain:
                 topographic=path.topographic, retinotopic=path.retinotopic, pre_index=index,
             )
 
+            if proj is not None and getattr(path, "word_map", False) and path.src == "thalamus":
+                # Речевой выход: вес VA/VLa → моторная кора — подбор (cfg.speech_tc_weight).
+                proj.weight.mul_(cfg.speech_tc_weight)
             if proj is not None and local_missing is not None and local_missing[0] > 0:
                 # Путь целиком (setk, k = k_data): недостающих нет — без пустого прохода по пре каждый шаг.
                 self.tc_missing.append((post, proj.pre.long(), local_missing[0], local_missing[1]))
@@ -3361,6 +3403,9 @@ class SpikingBrain:
         for name, mv in cfg.nucleus_bias_mv:
             if name in self.areas and name not in anatomy.DATA_REST:
                 self.bias[self.areas[name].E.slice] += mv
+        if getattr(cfg, "speech_out", False) and "thalamus" in self.areas and "gpi" not in self.areas:
+            # Речевой выход без GPi (частичный мозг): подпор VA подобран против GPi — сдвиг (cfg.speech_va_shift_mv).
+            self.bias[self.areas["thalamus"].E.slice] += cfg.speech_va_shift_mv
 
         if "lgn" in self.areas:
             # Покой клетки реле — по данным (cfg.relay_rest_mv), за вычетом

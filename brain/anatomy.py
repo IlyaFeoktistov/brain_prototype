@@ -387,7 +387,7 @@ def _mid_thalamic(src: str, dst: str) -> list[PathwaySpec]:
     ]
 
 
-def _motor_thalamic(src: str, dst: str) -> list[PathwaySpec]:
+def _motor_thalamic(src: str, dst: str, word_map: bool = False) -> list[PathwaySpec]:
     """
     Моторный таламус → агранулярная и дисгранулярная моторная кора: не в
     L4, как у сенсорного реле, а в L1 (верхушечные дендриты L2/3 — ветки
@@ -402,8 +402,8 @@ def _motor_thalamic(src: str, dst: str) -> list[PathwaySpec]:
     """
 
     return [
-        _path(src, dst, 20, 0.6, "thalamic_l1", name=f"{src} -> {dst} (L1)"),
-        _path(src, dst, 20, 0.6, "thalamic_l3", name=f"{src} -> {dst} (L3)"),
+        _path(src, dst, 20, 0.6, "thalamic_l1", name=f"{src} -> {dst} (L1)", word_map=word_map),
+        _path(src, dst, 20, 0.6, "thalamic_l3", name=f"{src} -> {dst} (L3)", word_map=word_map),
     ]
 
 
@@ -430,8 +430,12 @@ def pathways(cfg) -> list[PathwaySpec]:
         # к нашему TRN → MD (20 × 1.5 мВ = 30 мВ) — 12.9 мВ на 25 входов, по −0.51 мВ. Депрессии нет
         # (у авторов модели тоже; в срезах путь депрессирует — Edgerton & Jaeger 2014) [долг].
         *([_path("bg_pfc", "md", 25, -0.51)] if cfg.bg_pfc_to_md else []),
-        # Моторный таламус → речевая моторная кора — в L1 и L3 (_motor_thalamic).
-        *_motor_thalamic("thalamus", "motor"),
+        # Речевой выход (cfg.speech_out, упрощение): SNr канала слова → своя группа VA/VLa. Числа — как SNr → MD
+        # выше (Cavarretta & Jaeger 2023, VM мыши: 25 терминалей SNr по IPSC 47 пА) [сверить для VA/VLa].
+        *([_path("bg_pfc", "thalamus", *getattr(cfg, "speech_snr", (25, -0.51)), word_map=True)]
+          if getattr(cfg, "speech_out", False) else []),
+        # Моторный таламус → речевая моторная кора — в L1 и L3 (_motor_thalamic); при речевом выходе — по словам.
+        *_motor_thalamic("thalamus", "motor", word_map=getattr(cfg, "speech_out", False)),
         # Смысл → базолатеральная миндалина — путь коры (0.15 мВ), учится
         # дофамином.
         _path("association", "amygdala", 50, 0.15, plastic=True),

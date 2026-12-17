@@ -29,10 +29,15 @@ def main(o: dict) -> None:
     bg = o.get("bg") == "1"                                # каналы BG — слова (шаг 4, cfg.bg_words)
     flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3, "bg_words": bg,
                           "bg_hippo": bg and o.get("hippo") == "1",
-                          "bg_gpe_snr_diffuse": bg and o.get("diffuse", "1") == "1"})  # diffuse=0 — GPe→SNr по каналам
+                          "bg_gpe_snr_diffuse": bg and o.get("diffuse", "1") == "1",
+                          "speech_out": bg and o.get("speech") == "1"})         # речевой выход: SNr → VA/VLa → моторная  # diffuse=0 — GPe→SNr по каналам
     cfg.pair_memory_gain = float(o.get("gain", cfg.pair_memory_gain))
     cfg.pair_ca3_gain = float(o.get("ca3_gain", cfg.pair_ca3_gain))
     cfg.bg_channel_rate = o.get("rate", "1") == "1"       # rate=0 — прежний прямой вход плиток в каналы BG
+    cfg.va_current_off = o.get("va") == "0"                # va=0 — без подобранного тока VA (он против GPi)
+    if o.get("snr"):
+        k_, mv_ = o["snr"].split(":")
+        cfg.speech_snr = (int(k_), float(mv_))                 # SNr → VA/VLa: входов и PSP (речевой выход)
     if o.get("only"):
         cfg.only_areas = tuple(o["only"].split(","))         # мозг из зон цепи (ROADMAP «Порядок сборки»)
     cfg.size = "81000"
@@ -78,6 +83,17 @@ def main(o: dict) -> None:
             cort = r[torch.cat([s.reshape(-1) for s in z.cortex_src]).unique()]
             print(f"  пул коры: {float(cort.mean()):.2f} Гц (K под {z.cortex_rest_hz:.2f}); пик синапсов за подшаг "
                   f"{int(z.syn_peak)}, спайков {int(z.spike_peak)}", flush=True)
+            if "thalamus" in b.areas and "motor" in b.areas:
+                th = b.areas["thalamus"].E
+                tg = torch.stack([r[th.start + torch.arange(w, th.size, n_ch, device=r.device)].mean() for w in range(n_ch)])
+                mt = word_tiles(b, "L23", area="motor")
+                mg = torch.stack([r[c].mean() for c in mt])
+                print(f"  таламус VA/VLa по словам: мин {float(tg.min()):.1f}, медиана {float(tg.median()):.1f}, макс "
+                      f"{float(tg.max()):.1f} Гц; корр. с SNr канала {float(torch.corrcoef(torch.stack([tg, ch]))[0, 1]):+.2f}",
+                      flush=True)
+                print(f"  моторная L2/3 по плиткам слов: мин {float(mg.min()):.2f}, медиана {float(mg.median()):.2f}, "
+                      f"макс {float(mg.max()):.2f} Гц; корр. с таламусом {float(torch.corrcoef(torch.stack([mg, tg]))[0, 1]):+.2f}",
+                      flush=True)
         return
     life = WordsLife(mind)
     life.vocab.clear()
@@ -110,6 +126,14 @@ def main(o: dict) -> None:
     cortex: dict = {}
     memr: dict = {}
     snr: dict = {}
+    thal: dict = {}
+    mot: dict = {}
+    speech = bg and o.get("speech") == "1"
+    if speech:
+        mtiles = word_tiles(b, "L23", area="motor")
+        th0, n_th = b.areas["thalamus"].E.start, b.areas["thalamus"].E.size
+        print(f"речь: таламус VA/VLa {n_th} клеток (~{n_th // len(l23)} на слово), плитка моторной L2/3 "
+              f"{len(mtiles[0])} клеток", flush=True)
     if bg:
         snr0, n_snr = b.areas["bg_pfc"].E.start, b.areas["bg_pfc"].E.size
         n_ch = len(l23)
@@ -130,6 +154,9 @@ def main(o: dict) -> None:
             memr.setdefault(w, []).append(float(rates[m0 + zm.members[w]].mean()))
             if bg:
                 snr.setdefault(w, []).append(float(rates[snr0 + torch.arange(w, n_snr, n_ch, device=rates.device)].mean()))
+            if speech:
+                thal.setdefault(w, []).append(float(rates[th0 + torch.arange(w, n_th, n_ch, device=rates.device)].mean()))
+                mot.setdefault(w, []).append(float(rates[mtiles[w]].mean()))
         return spy(self, rates, ms)
 
     Murmur.read = spy2
@@ -138,6 +165,8 @@ def main(o: dict) -> None:
         cortex.clear()
         memr.clear()
         snr.clear()
+        thal.clear()
+        mot.clear()
         seen.clear()
         out = life.reply(text).split("\n")
         diag = " | ".join(f"{life.vocab[w]} z{z:+.1f} доля {x:.2f} (фон {m:.2f})" for w, (z, x, m) in sorted(seen.items()))
@@ -148,7 +177,10 @@ def main(o: dict) -> None:
                   f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(memr.items()) if not life.vocab[w].startswith("_"))
               + ("\n  SNr каналов слов в ответе, Гц: " + " | ".join(
                   f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(snr.items()) if not life.vocab[w].startswith("_"))
-                 if bg else ""),
+                 if bg else "")
+              + ("".join(f"\n  {t}, Гц: " + " | ".join(
+                  f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(d.items()) if not life.vocab[w].startswith("_"))
+                  for t, d in (("таламус VA/VLa групп слов", thal), ("моторная L2/3 плиток слов", mot))) if speech else ""),
               flush=True)
     b.plasticity = False
     for w in ("кошка", "мяукает", "собака", "лает", "рыба"):

@@ -259,12 +259,14 @@ class LKDZone:
                 getattr(self, k).copy_(val.to(self.device))
 
 
-def word_tiles(brain, layer: str) -> list[torch.Tensor]:
-    """Клетки E слоя ассоциативной коры по плиткам слов порта (та же раскладка, что engine wiring="words")."""
+def word_tiles(brain, layer: str, area: str | None = None) -> list[torch.Tensor]:
+    """Клетки E слоя ассоциативной коры по плиткам слов порта (та же раскладка, что engine wiring="words");
+    area — другая зона коры с той же раскладкой плиток (речевая моторная кора при cfg.speech_out)."""
 
     sensor = next(x for x in brain.sensors if x.name == "words")
-    area = brain.areas[sensor.area]
-    spec = next(a for a in brain.cfg.areas if a.name == sensor.area)
+    name = area or sensor.area
+    area = brain.areas[name]
+    spec = next(a for a in brain.cfg.areas if a.name == name)
     pop = area.layers[layer]["E"]
     xy = brain._sheet_place(spec, area, pop)
     side = float(xy.max()) + 1e-6

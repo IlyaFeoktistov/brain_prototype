@@ -3148,14 +3148,16 @@ class SpikingBrain:
                     from brain.lkd_memory import word_tiles
 
                     tiles = word_tiles(self, "L23")
-                    net = dict(net, channels=len(tiles))
+                    net = dict(net, channels=len(tiles),
+                               gpe_snr_diffuse=bool(getattr(self.cfg, "bg_gpe_snr_diffuse", False)))
                 hippo = None
                 ca3 = self.circuits.get("ca3")
                 if tiles is not None and getattr(self.cfg, "bg_hippo", False) and getattr(ca3, "words", None) is not None:
                     # Гиппокамп → стриатум: образ слова CA3 на вход D1 своего канала (brain/bg_pfc.py).
                     hippo = [m + ca3.first for m in ca3.words.members]
                 c = LindahlZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex,
-                                vta_cells, anatomy.RATES_HZ["vta"], word_tiles=tiles, hippo_words=hippo)
+                                vta_cells, anatomy.RATES_HZ["vta"], word_tiles=tiles, hippo_words=hippo,
+                                channel_rate=getattr(self.cfg, "bg_channel_rate", True))
                 if hippo is not None:
                     print(f"BG: вход C1 канала — кора / гиппокамп {c.cortex_k['C1']} клеток", flush=True)
             else:
@@ -4277,16 +4279,22 @@ class SpikingBrain:
             raise RuntimeError(f"блок Diehl & Cook: выстрелило больше DC_FIRED = {self.DC_FIRED} клеток поста за шаг "
                                f"({int(self.dc_lost)} строк без учёбы) — поднять Engine.DC_FIRED")
 
-        lost = float(self.dropped) + sum(float(c.dropped) for c in self.circuits.values())
+        # Источники по отдельности: таблица движка и сети зон (у каждой своя ёмкость) — чтобы видеть, где теряется.
+        parts = {"мозг": float(self.dropped)}
+        parts.update({name: float(c.dropped) for name, c in self.circuits.items()})
+        lost = sum(parts.values())
         seen = getattr(self, "_dropped_seen", 0.0)
+        seen_parts = getattr(self, "_dropped_parts", {})
 
         if lost < seen:
-            seen = 0.0
+            seen, seen_parts = 0.0, {}
 
         if lost > seen:
-            self._dropped_seen = lost
-            message = (f"переполнение таблицы событий: потеряно {lost - seen:.0f} синаптических событий "
-                       f"(ёмкость {getattr(self.out_all, 'capacity', 0)}; cfg.event_capacity {self.cfg.event_capacity})")
+            self._dropped_seen, self._dropped_parts = lost, parts
+            where = ", ".join(f"{k} {v - seen_parts.get(k, 0.0):.0f}" for k, v in parts.items()
+                              if v > seen_parts.get(k, 0.0))
+            message = (f"переполнение таблицы событий: потеряно {lost - seen:.0f} синаптических событий [{where}] "
+                       f"(ёмкость мозга {getattr(self.out_all, 'capacity', 0)}; cfg.event_capacity {self.cfg.event_capacity})")
 
             if self.cfg.event_overflow == "error":
                 raise RuntimeError(message + " — cfg.event_overflow='warn' для диагностики")

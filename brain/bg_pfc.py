@@ -142,7 +142,11 @@ def channels(par: dict, n: int) -> dict:
 
 def load_par(net: dict) -> dict:
     par = json.loads((DATA / net["par"]).read_text(encoding="utf-8"))
-    return channels(par, int(net["channels"]))
+    par = channels(par, int(net["channels"]))
+    if net.get("gpe_snr_diffuse"):
+        # [упрощение, cfg.bg_gpe_snr_diffuse] GPe → SNr без наборов: при 32 каналах набор GPe — 3–4 клетки (ISSUES 58).
+        par["conn"]["GI_SN_gaba"]["rule"] = "all-all"
+    return par
 
 
 def mean_rate(node: dict) -> float:
@@ -168,7 +172,7 @@ class LindahlZone:
     def __init__(self, net: dict, area, dt: float, device: torch.device, generator: torch.Generator,
                  cortex_cells: torch.Tensor, vta_cells: torch.Tensor | None = None, vta_rest_hz: float = 4.5,
                  word_tiles: list[torch.Tensor] | None = None, hippo_words: list[torch.Tensor] | None = None,
-                 hippo_share: float = 0.25, hippo_rest_hz: float = 0.42):
+                 hippo_share: float = 0.25, hippo_rest_hz: float = 0.42, channel_rate: bool = True):
         self.area, self.device, self.dt = area, device, dt
         self.substeps = round(dt / DT)
         if abs(self.substeps * DT - dt) > 1e-9:
@@ -224,6 +228,16 @@ class LindahlZone:
             hip_off = base + torch.cumsum(hsizes, 0) - hsizes
         self.cortex_k = {}
         in_cells, in_idx, pool_index = [], [], []
+        # Вход канала по частоте (channel_rate, cfg.bg_channel_rate): у авторов (сценарий Go/NoGo) каждый вход
+        # C1/C2 — свой независимый пуассон с частотой набора; канал несёт частоту, не общие спайки. Плитка слова в
+        # малом мозге — 32 клетки, а MSN берёт K ≈ 159 входов, поэтому прямые спайки плитки дают всем MSN канала
+        # один и тот же вход: в покое плитки 2.1–3.8 Гц, MSN каналов 0.1–8.9 Гц, SNr молчащих каналов 42–55 Гц
+        # (норма 20–35; tools/pair_chat_check.py rest_only=1, runs/bg_rest_ch_s1.log, 2026-12-17). Здесь вход —
+        # пуассон с частотой K × (доля спайков плитки за шаг, сглаженная τ RATE_TAU_MS) у каждого входа свой
+        # [стык: в мозге популяция канала — тысячи клеток, общие колебания малы; τ 50 мс — как вход памяти
+        # пар, brain/lkd_memory.py]. Учёба кора → MSN (Stde) по-прежнему видит спайки клеток пула.
+        rate_dst, rate_ch, rate_k, rate_kh = [], [], [], []
+        self.channel_rate = bool(channel_rate and tile_off is not None)
         for p in CORTEX_INPUTS:
             a, z = n.in_off[p]
             k = max(1, round(mean_rate(par["node"][p]) / rest_hz))
@@ -235,6 +249,10 @@ class LindahlZone:
                     kh = max(1, round(hippo_share * mean_rate(par["node"][p]) / hippo_rest_hz))
                     self.cortex_k[p] = (k, kh)
                 pick = tile_off[ch][:, None] + (torch.rand(z - a, k, generator=g) * sizes[ch][:, None]).long()
+                rate_dst.append(torch.arange(a, z) - n.N)
+                rate_ch.append(ch)
+                rate_k.append(torch.full((z - a,), float(k)))
+                rate_kh.append(torch.full((z - a,), float(kh) if hip_off is not None and p == "C1" else 0.0))
                 if hip_off is not None and p == "C1":
                     pick = torch.cat([pick, hip_off[ch][:, None]
                                       + (torch.rand(z - a, kh, generator=g) * hsizes[ch][:, None]).long()], 1)
@@ -246,6 +264,27 @@ class LindahlZone:
         self._pool_index = pool_index
         self.cortex_src = [c.to(device) for c in in_cells]          # [n_in, K] номера клеток мозга
         self.cortex_dst = [i.to(device) for i in in_idx]            # номера входов (от 0 = первый вход)
+        if self.channel_rate:
+            # Прямая сумма спайков — только для входов вне каналов (CF, CS); C1/C2 — пуассон по частоте плитки.
+            self.cortex_direct = [p not in ("C1", "C2") for p in CORTEX_INPUTS]
+            self.rate_dst = torch.cat(rate_dst).to(device)
+            self.rate_ch = torch.cat(rate_ch).to(device)
+            self.rate_k = torch.cat(rate_k).to(device, torch.float64)
+            self.rate_kh = torch.cat(rate_kh).to(device, torch.float64)
+            self.tile_cells = torch.cat(tiles).to(device)
+            self.tile_of = torch.repeat_interleave(torch.arange(n_ch), sizes).to(device)
+            self.tile_size = sizes.to(device, torch.float64)
+            self.tile_frac = torch.zeros(n_ch, dtype=torch.float64, device=device)
+            self.hip_frac = torch.zeros(n_ch, dtype=torch.float64, device=device)
+            self.hip_cells = None
+            if hip_off is not None:
+                self.hip_cells = torch.cat(hw).to(device)
+                self.hip_of = torch.repeat_interleave(torch.arange(n_ch), hsizes).to(device)
+                self.hip_size = hsizes.to(device, torch.float64)
+            import math
+            self.rate_keep = math.exp(-dt / self.RATE_TAU_MS)
+        else:
+            self.cortex_direct = [True] * len(CORTEX_INPUTS)
 
         # --- этап «в»: пластичные синапсы кора → MSN (Stde), дофамин от VTA мозга ---
         self.pool = pool.to(device)
@@ -316,6 +355,7 @@ class LindahlZone:
     # ------------------------------------------------------------------
 
     STATE = ("V", "u", "gs", "ring")
+    RATE_TAU_MS = 50.0          # сглаживание частоты плитки для входа канала (channel_rate)
 
     def state_dict(self) -> dict:
         n = self.net
@@ -324,6 +364,8 @@ class LindahlZone:
         out["k"] = self.k.clone()
         out["dropped"] = self.dropped.clone()
         out["da"], out["s_pre"] = self.da.clone(), self.s_pre.clone()
+        if self.channel_rate:
+            out["tile_frac"], out["hip_frac"] = self.tile_frac.clone(), self.hip_frac.clone()
         for p, r in self.stde.items():
             out.update({f"stde_{p}_{k}": getattr(r, k).clone() for k in Stde.STATE})
         return out
@@ -337,6 +379,9 @@ class LindahlZone:
         self.k.copy_(state["k"])
         self.dropped.copy_(state["dropped"])
         # Состояния до этапа «в» (кэши мозга) — без правила: веса авторов, следы пусты.
+        if self.channel_rate and "tile_frac" in state:
+            self.tile_frac.copy_(state["tile_frac"])
+            self.hip_frac.copy_(state["hip_frac"])
         if "da" in state:
             self.da.copy_(state["da"])
             self.s_pre.copy_(state["s_pre"])
@@ -419,8 +464,22 @@ class LindahlZone:
 
         cin = torch.zeros(1, self.n_in, dtype=torch.float64, device=self.device)
         s = brain_spikes.to(torch.float64)
-        for src, dst in zip(self.cortex_src, self.cortex_dst):
-            cin[0, dst] = s[src].sum(1)
+        for src, dst, direct in zip(self.cortex_src, self.cortex_dst, self.cortex_direct):
+            if direct:
+                cin[0, dst] = s[src].sum(1)
+        if self.channel_rate:
+            # Доля спайков плитки (и образа CA3) за шаг, сглаженная; вход i — пуассон K_i × доля своего канала.
+            n_ch = self.tile_frac.numel()
+            f = torch.zeros(n_ch, dtype=torch.float64, device=self.device).index_add_(
+                0, self.tile_of, s.index_select(0, self.tile_cells)) / self.tile_size
+            self.tile_frac.mul_(self.rate_keep).add_(f * (1.0 - self.rate_keep))
+            lam = self.rate_k * self.tile_frac.index_select(0, self.rate_ch)
+            if self.hip_cells is not None:
+                fh = torch.zeros(n_ch, dtype=torch.float64, device=self.device).index_add_(
+                    0, self.hip_of, s.index_select(0, self.hip_cells)) / self.hip_size
+                self.hip_frac.mul_(self.rate_keep).add_(fh * (1.0 - self.rate_keep))
+                lam = lam + self.rate_kh * self.hip_frac.index_select(0, self.rate_ch)
+            cin[0].index_copy_(0, self.rate_dst, torch.poisson(lam))
         if not self.stde:
             return cin, None
         extra = torch.zeros(1, self.n_in, dtype=torch.float64, device=self.device)

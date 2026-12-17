@@ -28,9 +28,11 @@ def main(o: dict) -> None:
     ca3 = o.get("mem") == "ca3"                              # память пар на CA3 Kopsick (brain/word_ca3.py)
     bg = o.get("bg") == "1"                                # каналы BG — слова (шаг 4, cfg.bg_words)
     flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3, "bg_words": bg,
-                          "bg_hippo": bg and o.get("hippo") == "1"})
+                          "bg_hippo": bg and o.get("hippo") == "1",
+                          "bg_gpe_snr_diffuse": bg and o.get("diffuse", "1") == "1"})  # diffuse=0 — GPe→SNr по каналам
     cfg.pair_memory_gain = float(o.get("gain", cfg.pair_memory_gain))
     cfg.pair_ca3_gain = float(o.get("ca3_gain", cfg.pair_ca3_gain))
+    cfg.bg_channel_rate = o.get("rate", "1") == "1"       # rate=0 — прежний прямой вход плиток в каналы BG
     if o.get("only"):
         cfg.only_areas = tuple(o["only"].split(","))         # мозг из зон цепи (ROADMAP «Порядок сборки»)
     cfg.size = "81000"
@@ -45,6 +47,37 @@ def main(o: dict) -> None:
         r = b.observe(3000.0, None)
         for name, a in b.areas.items():
             print(f"  покой {name}: E {float(r[a.E.slice].mean()):.2f} Гц", flush=True)
+        if "bg_pfc" in b.areas:
+            # Покой BG по типам сети Lindahl против авторов (как tools/bg_pfc_rest.py) и разброс SNr по каналам.
+            z = b.circuits["bg_pfc"]
+            rz = r[b.areas["bg_pfc"].cells]
+            rn = torch.empty_like(rz)
+            rn[z.order] = rz
+            for p in z.net.pops:
+                a_, zz = z.net.off[p]
+                x = rn[a_:zz]
+                print(f"  BG {p}: {float(x.mean()):6.2f} Гц (медиана {float(x.median()):5.2f}, молчат "
+                      f"{float((x == 0).float().mean()) * 100:3.0f}%)", flush=True)
+            a = b.areas["bg_pfc"].E
+            from brain.lkd_memory import word_tiles
+            n_ch = len(word_tiles(b, "L23"))
+            ch = torch.stack([r[a.start + torch.arange(w, a.size, n_ch, device=r.device)].mean() for w in range(n_ch)])
+            print(f"  SNr по {n_ch} каналам: мин {float(ch.min()):.1f}, медиана {float(ch.median()):.1f}, "
+                  f"макс {float(ch.max()):.1f} Гц; норма авторов 20–35 (Lindahl 2016, Mallet 2008)", flush=True)
+            # По каналам: частота плитки L2/3 (вход C1/C2), MSN D1 канала (набор i mod n сети), SNr канала.
+            tl = word_tiles(b, "L23")
+            a1, z1 = z.net.off["M1"]
+            m1 = rn[a1:z1]
+            m1ch = torch.stack([m1[w::n_ch].mean() for w in range(n_ch)])
+            print("  канал: плитка L2/3 / MSN D1 / SNr, Гц; размер плитки "
+                  f"{len(tl[0])} клеток", flush=True)
+            for w in range(n_ch):
+                print(f"    {w:2d}: {float(r[tl[w]].mean()):5.2f} / {float(m1ch[w]):5.2f} / {float(ch[w]):5.1f}", flush=True)
+            x = torch.stack([m1ch, ch])
+            print(f"  корреляция MSN D1 — SNr по каналам {float(torch.corrcoef(x)[0, 1]):+.2f}", flush=True)
+            cort = r[torch.cat([s.reshape(-1) for s in z.cortex_src]).unique()]
+            print(f"  пул коры: {float(cort.mean()):.2f} Гц (K под {z.cortex_rest_hz:.2f}); пик синапсов за подшаг "
+                  f"{int(z.syn_peak)}, спайков {int(z.spike_peak)}", flush=True)
         return
     life = WordsLife(mind)
     life.vocab.clear()

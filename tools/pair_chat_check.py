@@ -259,10 +259,25 @@ def main(o: dict) -> None:
     # Этап 3 «сам вспоминает»: тишина, прибор пишет всплывшее (все слова выше порога за окно 100 мс).
     quiet = float(o.get("quiet", 20_000))
     events = []
+    memr.clear()
+    snr.clear()
+    mot.clear()
     for k in range(int(quiet / 100)):
         life.live(100.0)
         if life.murmur.above:
             events.append((k * 100, tuple(life.murmur.above)))
+    if quiet > 0:
+        # Сам вспоминает? Ансамбли памяти (и SNr, моторная) по окнам 100 мс тишины: всплески выученных слов.
+        for name, d in (("ансамбли памяти", memr), ("SNr каналов", snr), ("моторная плиток", mot)):
+            parts = []
+            for w, v in sorted(d.items()):
+                if life.vocab[w].startswith("_") or not v:
+                    continue
+                t = torch.tensor(v)
+                hi = int((t > 5.0).sum()) if name != "SNr каналов" else int((t < 10.0).sum())
+                parts.append(f"{life.vocab[w]} ср {float(t.mean()):.1f} макс {float(t.max()):.1f} "
+                             f"{'окон <10 Гц' if name == 'SNr каналов' else 'окон >5 Гц'} {hi}")
+            print(f"  тишина, {name}: " + " | ".join(parts), flush=True)
     print(f"--- тишина {quiet / 1000:.0f} с: всплыло {len(events)} раз: "
           + ", ".join(f"{t / 1000:.1f} с {'+'.join(w)}" for t, w in events[:40]), flush=True)
     if dump:

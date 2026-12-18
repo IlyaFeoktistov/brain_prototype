@@ -436,6 +436,10 @@ def pathways(cfg) -> list[PathwaySpec]:
           if getattr(cfg, "speech_out", False) else []),
         # Моторный таламус → речевая моторная кора — в L1 и L3 (_motor_thalamic); при речевом выходе — по словам.
         *_motor_thalamic("thalamus", "motor", word_map=getattr(cfg, "speech_out", False)),
+        # Копия речи через PV коры (cfg.efference_pv, выключено — на малом листе не глушит): моторная плитка слова →
+        # PV L4 плитки того же слова.
+        *([_path("motor", "association", *getattr(cfg, "efference_syn", (50, 0.5)), "efference", word_map=True)]
+          if getattr(cfg, "efference_pv", False) else []),
         # Смысл → базолатеральная миндалина — путь коры (0.15 мВ), учится
         # дофамином.
         _path("association", "amygdala", 50, 0.15, plastic=True),

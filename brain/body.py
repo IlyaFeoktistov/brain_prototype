@@ -9,6 +9,8 @@ SensorSpec в BrainConfig.sensors().
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -111,14 +113,24 @@ class Words:
         self.cfg, self.offset, self.size, self.n, self.device = cfg, offset, size, n_receptors, device
         self.per = size // cfg.words_count
 
-    def hear(self, word: int | list[int] | None, ms: float) -> torch.Tensor:
-        """Растр всех рецепторов мозга на ms: звучит word (список — несколько слов разом; None — тишина)."""
+    def hear(self, word: int | list[int] | None, ms: float, voice: torch.Tensor | None = None,
+             gain: torch.Tensor | None = None) -> torch.Tensor:
+        """Растр всех рецепторов мозга на ms: звучит word (список — несколько слов разом; None — тишина); voice —
+        свой голос (громкость каждого слова 0–1, Mouth.loudness) в те же рецепторы: ухо своё и чужое не различает;
+        gain — пропуск входа каждого слова (эфферентная копия, Mouth.copy_gain)."""
 
         steps = int(round(ms / self.cfg.dt_ms))
         out = torch.zeros(steps, self.n, device=self.device)
+        loud = torch.zeros(self.cfg.words_count, device=self.device)
+        if voice is not None:
+            loud[: voice.numel()] = voice
         for w in ([] if word is None else word if isinstance(word, (list, tuple)) else [word]):
+            loud[w] = 1.0
+        if gain is not None:
+            loud[: gain.numel()] *= gain
+        for w in loud.nonzero().squeeze(1).tolist():
             a = self.offset + w * self.per
-            p = self.cfg.words_hz * self.cfg.dt_ms / 1000.0
+            p = float(loud[w]) * self.cfg.words_hz * self.cfg.dt_ms / 1000.0
             out[:, a: a + self.per] = (torch.rand(steps, self.per, device=self.device) < p).float()
         return out
 
@@ -126,6 +138,47 @@ class Words:
     def of(cls, brain) -> "Words":
         i = [s.name for s in brain.sensors].index("words")
         return cls(brain.cfg, brain.sensor_offsets[i], brain.sensors[i].size, brain.n_receptors, brain.device)
+
+
+class Mouth:
+    """
+    Рот (речевой выход, cfg.speech_out): у каждого слова своя плитка в L2/3 речевой моторной коры (lkd_memory
+    .word_tiles, как у порта слов). Упрощение артикуляции: команда слова — частота его плитки, сглаженная с τ TAU_MS
+    (порядка длительности слова: пачка на 100 мс слова не произносит, держится — произносит); громкость — от ON_HZ
+    (порог набора мышцы) до полной при FULL_HZ. Это тело, не мозг: слово выбрал мозг (BG → таламус → моторная кора).
+    С cfg.self_hearing голос возвращается в уши — в те же рецепторы порта слов, что и чужой (Words.hear, voice).
+    """
+
+    # Сглаживание и порог — подбор по чату (2 зерна, runs/speech_wins_s1..2.json, 2026-12-18): в ответе чужие плитки
+    # дают одиночные пачки 8–31 Гц, партнёр держится 10–20 Гц; сглаженно партнёр ≥ 11.3, чужие ≤ 9.2 Гц. Полная
+    # громкость — у выше среднего партнёра (12–15 Гц). [подобрано, ISSUES 58]
+    TAU_MS = 500.0
+    ON_HZ = 10.0
+    FULL_HZ = 15.0
+
+    def __init__(self, brain):
+        from brain.lkd_memory import word_tiles
+
+        self.tiles = [t.to(brain.device) for t in word_tiles(brain, "L23", area="motor")]
+        self.hz = torch.zeros(len(self.tiles), device=brain.device)      # сглаженная частота плитки слова, Гц
+
+    def update(self, rates: torch.Tensor, ms: float) -> None:
+        """Прожито окно ms с частотами rates всех клеток — команда слов сглаживается."""
+
+        a = 1.0 - math.exp(-ms / self.TAU_MS)
+        now = torch.stack([rates[t].mean() for t in self.tiles])
+        self.hz += a * (now - self.hz)
+
+    def loudness(self) -> torch.Tensor:
+        """Громкость каждого слова, 0–1."""
+
+        return ((self.hz - self.ON_HZ) / (self.FULL_HZ - self.ON_HZ)).clamp(0.0, 1.0)
+
+    def copy_gain(self, floor: float) -> torch.Tensor:
+        """Эфферентная копия (cfg.efference_copy): пропуск входа каждого слова — 1 в молчании, floor при полной
+        громкости этого слова."""
+
+        return 1.0 - (1.0 - floor) * self.loudness()
 
 
 class Hand:

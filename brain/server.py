@@ -27,7 +27,6 @@ from pathlib import Path
 import os
 import queue
 import threading
-import math
 import time
 
 import torch
@@ -95,29 +94,22 @@ class Murmur:
     BASE_MS = 10_000.0     # память фона слова: 10 с — дольше любого слова, короче смены состояния (сон)
     Z_SAID = 6.0           # выше фона на 6 биномиальных разбросов: шум 40 клеток памяти — до z 4.3 (клетки коррелированы), вспомненный партнёр — z 16 (2026-12-16) [подобрано, ISSUES 58]
     CELLS = 40             # клеток на слово, как у считывания порта слов (ISSUES 31) [подобрано]
-    # Речевой выход (cfg.speech_out): «рот» держит команду, а не окно 100 мс — частота плитки сглаживается с τ ~ длительность
-    # слова (0.3–0.5 с); слово сказано, когда сглаженная частота плитки выше SPEECH_HZ. Пуассоновский z на окно 100 мс не
-    # годится: в ответе чужие плитки дают одиночные пачки 8–19 Гц (z 20–40), партнёр же держится 10–20 Гц всё окно
-    # ответа; со сглаживанием 500 мс по двум зёрнам после учёбы партнёр ≥ 11.3 Гц, чужие ≤ 9.2 — горячая плитка «рыба»
-    # зерна 1, её канал BG приоткрывается (runs/speech_wins_s1/s2.json, 2026-12-18; ISSUES 58) [подобрано]
-    SPEECH_TAU_MS = 500.0
-    SPEECH_HZ = 10.0
+    # Речевой выход (cfg.speech_out): прибор читает рот (brain/body.Mouth) — слово сказано, пока его громкость > 0.
 
     def __init__(self, brain, vocab: list[str]):
         self.vocab = vocab
-        self.brain = brain
-        self.t_read = None                                # время мозга последнего чтения (затухание между чтениями)
+        self.mouth = None
         sensor = next(x for x in brain.sensors if x.name == "words")
         pop = brain.areas[sensor.area].layers["L23"]["E"]
         self.tiles = None
         if getattr(brain.cfg, "speech_out", False) and "motor" in brain.areas:
             # Речевой выход (cfg.speech_out): прибор — электрод на «рот», плитки слов речевой моторной коры L2/3.
             # Слово мозг выбрал сам (BG → таламус → моторная кора); у каждого слова своя плитка, отпечатки не нужны.
-            from brain.lkd_memory import word_tiles
+            from brain.body import Mouth
 
-            mot = brain.areas["motor"].layers["L23"]["E"]
-            self.cells = torch.arange(mot.start, mot.stop, device=brain.device)
-            self.tiles = [t.to(brain.device) - mot.start for t in word_tiles(brain, "L23", area="motor")]
+            self.mouth = Mouth(brain)
+            self.cells = torch.arange(brain.n, device=brain.device)
+            self.tiles = self.mouth.tiles
         elif getattr(brain.cfg, "pair_ca3", False) and "ca3" in brain.circuits \
                 and getattr(brain.circuits["ca3"], "words", None) is not None:
             # Память пар на CA3 (brain/word_ca3.py): прибор читает пирамидные CA3, как клетки понятий у Quiroga.
@@ -202,21 +194,12 @@ class Murmur:
         return self.name(best), [[self.name(w), round(share[w], 3)] for w in top], round(z[best], 1)
 
     def _read_speech(self, rates: torch.Tensor, ms: float):
-        """Моторная кора: сглаженная частота плитки слова, Гц (SPEECH_TAU_MS); выше SPEECH_HZ — слово сказано."""
+        """Рот: слова, которые он сейчас произносит (громкость > 0); команда обновляется в WordsLife._observe."""
 
-        # Пока прибор не читал (мозг слушал реплику), сглаженное затухает по времени мозга — иначе прошлый ответ
-        # переходил в следующий (2026-12-18: на «собака» печаталось «кошка мяукает» из прошлого ответа).
-        now = float(self.brain.time_ms)
-        gap = max(0.0, now - ms - self.t_read) if self.t_read is not None else 0.0
-        self.t_read = now
-        keep = math.exp(-gap / self.SPEECH_TAU_MS)
-        a = 1.0 - math.exp(-ms / self.SPEECH_TAU_MS)
-        r = rates[self.cells]
-        for w, idx in self.pick.items():
-            self.mean[w] = keep * self.mean[w] + a * (float(r[idx].mean()) - keep * self.mean[w])
-        hz = dict(self.mean)
+        hz = {w: float(self.mouth.hz[w]) for w in self.pick}
         self.last_z = hz
-        self.above = [self.name(w) for w in sorted(hz, key=hz.get, reverse=True) if hz[w] >= self.SPEECH_HZ]
+        loud = self.mouth.loudness()
+        self.above = [self.name(w) for w in sorted(hz, key=hz.get, reverse=True) if float(loud[w]) > 0.0]
         if not self.above:
             return None
         top = sorted(hz, key=hz.get, reverse=True)[:4]
@@ -275,9 +258,30 @@ class WordsLife:
         self.murmur = Murmur(self.brain, self.vocab) if self.port is not None else None
         self.murmur_book: dict[int, tuple[torch.Tensor, int]] = {}
 
+    VOICE_MS = 50.0         # кусок жизни, после которого рот обновляет команду (и голос, если мозг себя слышит)
+
+    def _observe(self, ms: float, word=None) -> torch.Tensor:
+        """Прожить ms, пока звучит word (None — тишина): кусками VOICE_MS, рот обновляется после каждого; с
+        cfg.self_hearing его голос звучит в те же уши. Частоты всех клеток за ms."""
+
+        mouth = self.murmur.mouth if self.murmur is not None else None
+        if mouth is None:
+            return self.brain.observe(ms, self.port.hear(word, ms))
+        cfg = self.mind.cfg
+        hear_self = getattr(cfg, "self_hearing", False)
+        copy = getattr(cfg, "efference_copy", False)
+        total, t = None, 0.0
+        while t < ms - 1e-6:
+            d = min(self.VOICE_MS, ms - t)
+            r = self.brain.observe(d, self.port.hear(word, d, mouth.loudness() if hear_self else None,
+                                                     mouth.copy_gain(cfg.efference_gain) if copy else None))
+            mouth.update(r, d)
+            total = r * d if total is None else total + r * d
+            t += d
+        return total / ms
+
     def live(self, ms: float) -> str:
-        sensory = self.port.hear(None, ms) if self.port is not None else None
-        rates = self.brain.observe(ms, sensory)
+        rates = self._observe(ms) if self.port is not None else self.brain.observe(ms, None)
         if self.murmur is not None and getattr(self.mind.cfg, "murmur", True):
             said = self.murmur.read(rates, ms)
             if said is not None and self.on_murmur is not None:
@@ -296,11 +300,10 @@ class WordsLife:
     def _hear(self, w: int | list[int]) -> tuple[torch.Tensor, torch.Tensor]:
         """Покой (тишина REST_MS) и ответ в окне чтения, частоты всех клеток."""
 
-        b, port = self.brain, self.port
-        rest = b.observe(self.REST_MS, port.hear(None, self.REST_MS))
-        r = b.observe(self.ON_MS, port.hear(w, self.ON_MS)) * self.ON_MS
-        r += b.observe(self.READ_MS - self.ON_MS, port.hear(None, self.READ_MS - self.ON_MS)) * (self.READ_MS - self.ON_MS)
-        b.observe(self.OFF_MS - self.READ_MS, port.hear(None, self.OFF_MS - self.READ_MS))
+        rest = self._observe(self.REST_MS)
+        r = self._observe(self.ON_MS, w) * self.ON_MS
+        r += self._observe(self.READ_MS - self.ON_MS) * (self.READ_MS - self.ON_MS)
+        self._observe(self.OFF_MS - self.READ_MS)
         return rest, r / self.READ_MS
 
     def reply(self, text: str) -> str:
@@ -350,7 +353,7 @@ class WordsLife:
             said = []
             t = 0.0
             while t < self.ANSWER_MS:
-                r = self.brain.observe(self.ANSWER_WIN, self.port.hear(None, self.ANSWER_WIN))
+                r = self._observe(self.ANSWER_WIN)
                 self.murmur.read(r, self.ANSWER_WIN)
                 for word in self.murmur.above:
                     if word not in said:

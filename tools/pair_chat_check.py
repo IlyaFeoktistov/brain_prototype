@@ -34,6 +34,9 @@ def main(o: dict) -> None:
     cfg.pair_memory_gain = float(o.get("gain", cfg.pair_memory_gain))
     cfg.pair_ca3_gain = float(o.get("ca3_gain", cfg.pair_ca3_gain))
     cfg.bg_channel_rate = o.get("rate", "1") == "1"       # rate=0 — прежний прямой вход плиток в каналы BG
+    cfg.self_hearing = o.get("hear") == "1"               # мозг слышит себя: голос рта в порт слов (body.Mouth)
+    cfg.efference_copy = o.get("copy") == "1"              # эфферентная копия: вход своего слова глушится, пока рот его говорит
+    cfg.efference_gain = float(o.get("copy_gain", cfg.efference_gain))
     cfg.va_current_off = o.get("va") == "0"                # va=0 — без подобранного тока VA (он против GPi)
     if o.get("snr"):
         k_, mv_ = o["snr"].split(":")

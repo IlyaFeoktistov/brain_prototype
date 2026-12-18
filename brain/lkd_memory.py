@@ -259,18 +259,23 @@ class LKDZone:
                 getattr(self, k).copy_(val.to(self.device))
 
 
-def word_tiles(brain, layer: str, area: str | None = None) -> list[torch.Tensor]:
-    """Клетки E слоя ассоциативной коры по плиткам слов порта (та же раскладка, что engine wiring="words");
-    area — другая зона коры с той же раскладкой плиток (речевая моторная кора при cfg.speech_out)."""
+def word_tiles(brain, layer: str, area: str | None = None, kind: str = "E", group: bool = False):
+    """Клетки слоя ассоциативной коры по плиткам слов порта (та же раскладка, что engine wiring="words");
+    area — другая зона коры с той же раскладкой плиток (речевая моторная кора при cfg.speech_out); kind — тип клеток
+    слоя (E, PV…); group — вместо списка плиток слово каждой клетки (вне плиток −1)."""
 
     sensor = next(x for x in brain.sensors if x.name == "words")
     name = area or sensor.area
     area = brain.areas[name]
     spec = next(a for a in brain.cfg.areas if a.name == name)
-    pop = area.layers[layer]["E"]
+    pop = area.layers[layer][kind]
     xy = brain._sheet_place(spec, area, pop)
-    side = float(xy.max()) + 1e-6
+    # Сторона листа — по E слоя (все типы на одном квадрате, _sheet_place): у малой популяции максимум места меньше.
+    side = float(brain._sheet_place(spec, area, area.layers[layer]["E"]).max()) + 1e-6
     grid = math.ceil(math.sqrt(sensor.cols))
-    tile = (xy[:, 0] / side * grid).long().clamp(max=grid - 1) + grid * (xy[:, 1] / side * grid).long().clamp(max=grid - 1)
+    tile = (xy[:, 0] / side * grid).long().clamp(min=0, max=grid - 1) \
+        + grid * (xy[:, 1] / side * grid).long().clamp(min=0, max=grid - 1)
+    if group:
+        return torch.where(tile < sensor.cols, tile, torch.full_like(tile, -1))
     cells = torch.arange(pop.size, device=xy.device) + pop.start
     return [cells[tile == w] for w in range(sensor.cols)]

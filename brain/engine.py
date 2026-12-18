@@ -864,6 +864,10 @@ class SpikingBrain:
                     for w, cells in enumerate(word_tiles(self, L, area=area.name)):
                         group[cells - pop.start] = w
                     return group
+                for kind, p in d.items():
+                    if kind != "E" and p.start == pop.start and p.size == pop.size:
+                        # Тормозные слоя — по тем же плиткам листа (место клетки — _sheet_place, как у E).
+                        return word_tiles(self, L, area=area.name, kind=kind, group=True)
         return group
 
     def _word_pre(self, pre_pop: Population, post: Population, k: int) -> torch.Tensor:
@@ -1212,6 +1216,12 @@ class SpikingBrain:
         if getattr(path, "post_type", ""):
             # Путь в один тип сети зоны (PathwaySpec.post_type).
             return pre, self._circuit_type(dst, path.post_type), None, False
+
+        if direction == "efference" and src.layers is not None and dst.layers is not None:
+            # Эфферентная копия (cfg.efference_copy): L2/3 моторной коры → PV входного слоя L4 слуховой (у нас —
+            # смысловой) коры; у мыши аксоны M2 в слуховой коре возбуждают прежде всего PV, те подавляют ответ на
+            # звук своего движения (Schneider, Nelson & Mooney 2014, https://doi.org/10.1038/nature13724).
+            return src.layers["L23"]["E"], dst.layers["L4"]["PV"], None, False
 
         if direction == "ct" and src.layers is not None:
             # Кортикоталамический путь — из L6 (Sherman & Guillery).

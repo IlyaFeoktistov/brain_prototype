@@ -27,6 +27,7 @@ from pathlib import Path
 import os
 import queue
 import threading
+import math
 import time
 
 import torch
@@ -94,12 +95,30 @@ class Murmur:
     BASE_MS = 10_000.0     # память фона слова: 10 с — дольше любого слова, короче смены состояния (сон)
     Z_SAID = 6.0           # выше фона на 6 биномиальных разбросов: шум 40 клеток памяти — до z 4.3 (клетки коррелированы), вспомненный партнёр — z 16 (2026-12-16) [подобрано, ISSUES 58]
     CELLS = 40             # клеток на слово, как у считывания порта слов (ISSUES 31) [подобрано]
+    # Речевой выход (cfg.speech_out): «рот» держит команду, а не окно 100 мс — частота плитки сглаживается с τ ~ длительность
+    # слова (0.3–0.5 с); слово сказано, когда сглаженная частота плитки выше SPEECH_HZ. Пуассоновский z на окно 100 мс не
+    # годится: в ответе чужие плитки дают одиночные пачки 8–19 Гц (z 20–40), партнёр же держится 10–20 Гц всё окно
+    # ответа; со сглаживанием 500 мс по двум зёрнам после учёбы партнёр ≥ 11.3 Гц, чужие ≤ 9.2 — горячая плитка «рыба»
+    # зерна 1, её канал BG приоткрывается (runs/speech_wins_s1/s2.json, 2026-12-18; ISSUES 58) [подобрано]
+    SPEECH_TAU_MS = 500.0
+    SPEECH_HZ = 10.0
 
     def __init__(self, brain, vocab: list[str]):
         self.vocab = vocab
+        self.brain = brain
+        self.t_read = None                                # время мозга последнего чтения (затухание между чтениями)
         sensor = next(x for x in brain.sensors if x.name == "words")
         pop = brain.areas[sensor.area].layers["L23"]["E"]
-        if getattr(brain.cfg, "pair_ca3", False) and "ca3" in brain.circuits \
+        self.tiles = None
+        if getattr(brain.cfg, "speech_out", False) and "motor" in brain.areas:
+            # Речевой выход (cfg.speech_out): прибор — электрод на «рот», плитки слов речевой моторной коры L2/3.
+            # Слово мозг выбрал сам (BG → таламус → моторная кора); у каждого слова своя плитка, отпечатки не нужны.
+            from brain.lkd_memory import word_tiles
+
+            mot = brain.areas["motor"].layers["L23"]["E"]
+            self.cells = torch.arange(mot.start, mot.stop, device=brain.device)
+            self.tiles = [t.to(brain.device) - mot.start for t in word_tiles(brain, "L23", area="motor")]
+        elif getattr(brain.cfg, "pair_ca3", False) and "ca3" in brain.circuits \
                 and getattr(brain.circuits["ca3"], "words", None) is not None:
             # Память пар на CA3 (brain/word_ca3.py): прибор читает пирамидные CA3, как клетки понятий у Quiroga.
             mem = brain.areas["ca3"].E
@@ -127,6 +146,14 @@ class Murmur:
         """Слово w прозвучало: прибавка клеток L2/3 E к тишине — средняя по услышанному (WordsLife.reply)."""
 
         self.gains[w] = gain.to(self.device)
+        if self.tiles is not None:
+            # Моторная кора: слово — его плитка (Murmur.__init__), отбирать клетки не нужно.
+            for v in self.gains:
+                self.pick[v] = self.tiles[v]
+                self.mean.setdefault(v, 0.0)
+                self.var.setdefault(v, 0.0)
+                self.lived.setdefault(v, 0.0)
+            return
         for v, g in self.gains.items():
             others = [x for u, x in self.gains.items() if u != v]
             sel = g - torch.stack(others).mean(0) if others else g
@@ -141,6 +168,9 @@ class Murmur:
         self.above = []
         if not self.pick:
             return None
+        if self.tiles is not None:
+            return self._read_speech(rates, ms)
+        thr = self.Z_SAID
         fired = (rates[self.cells] * ms / 1000.0 >= 1.0).float()
         a = min(1.0, ms / self.BASE_MS)
         share, z = {}, {}
@@ -154,21 +184,44 @@ class Murmur:
                 p = min(max(self.mean[w], 1.0 / self.CELLS), 1.0 - 1.0 / self.CELLS)
                 z[w] = (x - self.mean[w]) / (p * (1.0 - p) / len(idx)) ** 0.5
             # Фон — только по окнам без слова «на уме»: иначе сами события раздувают разброс.
-            if w not in z or z[w] < self.Z_SAID:
+            if w not in z or z[w] < thr:
                 d = x - self.mean[w]
                 self.mean[w] += a * d
                 self.var[w] = (1 - a) * (self.var[w] + a * d * d)
             self.lived[w] += ms
         # Все слова выше порога за окно (по убыванию z): эхо вопроса сильнее вспомненного — по одному лучшему
         # партнёр не виден (2026-12-16: «собака» z 6.3, «лает» z 4.0 — печаталось только «собака»).
-        self.above = [self.name(w) for w in sorted(z, key=z.get, reverse=True) if z[w] >= self.Z_SAID]
+        self.last_z = z
+        self.above = [self.name(w) for w in sorted(z, key=z.get, reverse=True) if z[w] >= thr]
         if not z:
             return None
         best = max(z, key=z.get)
-        if z[best] < self.Z_SAID:
+        if z[best] < thr:
             return None
         top = sorted(share, key=share.get, reverse=True)[:4]
         return self.name(best), [[self.name(w), round(share[w], 3)] for w in top], round(z[best], 1)
+
+    def _read_speech(self, rates: torch.Tensor, ms: float):
+        """Моторная кора: сглаженная частота плитки слова, Гц (SPEECH_TAU_MS); выше SPEECH_HZ — слово сказано."""
+
+        # Пока прибор не читал (мозг слушал реплику), сглаженное затухает по времени мозга — иначе прошлый ответ
+        # переходил в следующий (2026-12-18: на «собака» печаталось «кошка мяукает» из прошлого ответа).
+        now = float(self.brain.time_ms)
+        gap = max(0.0, now - ms - self.t_read) if self.t_read is not None else 0.0
+        self.t_read = now
+        keep = math.exp(-gap / self.SPEECH_TAU_MS)
+        a = 1.0 - math.exp(-ms / self.SPEECH_TAU_MS)
+        r = rates[self.cells]
+        for w, idx in self.pick.items():
+            self.mean[w] = keep * self.mean[w] + a * (float(r[idx].mean()) - keep * self.mean[w])
+        hz = dict(self.mean)
+        self.last_z = hz
+        self.above = [self.name(w) for w in sorted(hz, key=hz.get, reverse=True) if hz[w] >= self.SPEECH_HZ]
+        if not self.above:
+            return None
+        top = sorted(hz, key=hz.get, reverse=True)[:4]
+        best = top[0]
+        return self.name(best), [[self.name(w), round(hz[w], 1)] for w in top], round(hz[best], 1)
 
 
 class WordsLife:
@@ -410,8 +463,10 @@ class BrainHost:
     def _murmur(self, word: str, choices: list, z: float) -> None:
         """Бормотание словесного мозга (WordsLife.murmur): слово «на уме» в тишине — в «Мысли», как нажатие руки."""
 
+        # Речевой выход (Murmur.tiles): мерка — сглаженная частота моторной плитки, Гц, а не z против фона.
+        speech = getattr(self.session.murmur, "tiles", None) is not None
         self.emit({"type": "press", "t": self.mind.brain.time_ms, "char": word, "reply": False, "choices": choices,
-                   "z": z})
+                   "hz" if speech else "z": z})
 
     def _saccade(self, before: float, gaze: float) -> None:
         self._fixation(before)

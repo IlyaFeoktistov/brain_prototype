@@ -145,6 +145,7 @@ export interface Press {
   choices: [string, number][];
   // Словесный мозг: слово «на уме» (прибор Murmur) — насколько плитка выше своего фона, в разбросах.
   z?: number;
+  hz?: number;              // речевой выход: сглаженная частота моторной плитки слова, Гц (brain/server.Murmur)
 }
 
 // Глаз и рука (brain/view.py), ~5 Гц: картинки rows × cols по строкам.

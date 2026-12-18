@@ -41,9 +41,11 @@ export function Thoughts({ presses, live }: { presses: Press[]; live: boolean })
               <span className="chain-label">{chain[0].reply ? "в ответ" : "в тишине"}</span>
               {chain.map((p, i) => (
                 <button key={i} type="button" className={p === shown ? "press on" : "press"} onClick={() => setPicked(p)}
-                        title={(p.z !== undefined ? `выше своего фона в ${p.z} раза разброса; ` : "") +
-                               p.choices.map(([c, v]) => `«${c}» ${Math.round(v * 100)}%`).join(", ")}>
-                  {p.char === " " ? "␣" : p.char}{p.z !== undefined ? " " : ""}
+                        title={p.hz !== undefined
+                          ? "моторная кора: " + p.choices.map(([c, v]) => `«${c}» ${v} Гц`).join(", ")
+                          : (p.z !== undefined ? `выше своего фона в ${p.z} раза разброса; ` : "") +
+                            p.choices.map(([c, v]) => `«${c}» ${Math.round(v * 100)}%`).join(", ")}>
+                  {p.char === " " ? "␣" : p.char}{p.z !== undefined || p.hz !== undefined ? " " : ""}
                 </button>
               ))}
             </p>
@@ -51,11 +53,13 @@ export function Thoughts({ presses, live }: { presses: Press[]; live: boolean })
         )}
       </div>
       {shown && (
-        <p className="choices" title={shown.z !== undefined ? "доля выстреливших клеток плитки слова в коре (L2/3) за окно" : "доля выстреливших клеток движения клавиши"}>
-          <strong>«{shown.char === " " ? "␣" : shown.char}» {shown.z !== undefined ? `(выше фона на ${shown.z} разброса) — плитки:` : "выбрано из:"}</strong>
+        <p className="choices" title={shown.hz !== undefined ? "частота плитки слова в речевой моторной коре (L2/3), сглажено 0.5 с; сказано от 10 Гц"
+                                      : shown.z !== undefined ? "доля выстреливших клеток плитки слова в коре (L2/3) за окно" : "доля выстреливших клеток движения клавиши"}>
+          <strong>«{shown.char === " " ? "␣" : shown.char}» {shown.hz !== undefined ? `(моторная кора ${shown.hz} Гц) — плитки:`
+                    : shown.z !== undefined ? `(выше фона на ${shown.z} разброса) — плитки:` : "выбрано из:"}</strong>
           {shown.choices.map(([c, v], i) => (
             <span key={i} className={c === shown.char ? "choice-best" : ""}>
-              {c === " " ? "␣" : c} {Math.round(v * 100)}%
+              {c === " " ? "␣" : c} {shown.hz !== undefined ? `${v} Гц` : `${Math.round(v * 100)}%`}
             </span>
           ))}
         </p>

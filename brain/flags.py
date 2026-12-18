@@ -28,6 +28,10 @@ from dataclasses import dataclass
 # мозг поменьше (ядра по данным остаются своего размера, ~99 тыс.).
 SMALL_COLUMN = 1000
 
+# Зоны пути чата (флаг chat_chain, ROADMAP «Порядок сборки»): кора слов → память CA3 → BG → таламус VA/VLa → речевая
+# моторная кора; размеры зон — как в целом мозге того же размера (cfg.only_areas).
+CHAT_CHAIN = ("association", "ca3", "bg_pfc", "thalamus", "trn_motor", "motor")
+
 # Зона, где подобранный ток таламуса VA/VLa (cfg.nucleus_bias_mv) гонит руку.
 VA_AREA = "thalamus"
 
@@ -112,6 +116,13 @@ FLAGS: tuple[Flag, ...] = (
          "слово выходит из мозга, а не читается прибором из памяти. Топография по слову точнее настоящей. Нужен bg_words.",
          "brain/anatomy.py, brain/engine.py _word_pre, docs/ISSUES.md 58",
          replace="речевая моторная кора с артикуляцией (Bouchard 2013) и грубой топографией петли BG — таламус — кора"),
+    Flag("chat_chain", "мозг только из зон пути чата (кора, CA3, BG, таламус VA/VLa, моторная кора)", "wiring",
+         "partial",
+         "Собирается только путь чата, как в опытах (tools/pair_chat_check.py only=...): ×5 быстрее целого мозга, "
+         "размеры зон те же. Без GPi подпор VA сдвигается (cfg.speech_va_shift_mv). Для речи включить вместе: "
+         "pair_ca3, bg_words, bg_hippo, bg_gpe_snr_diffuse, speech_out; органы — только слова.",
+         "brain/flags.py CHAT_CHAIN, ROADMAP «Порядок сборки»",
+         replace="целый мозг (все зоны, GPi речевой петли вместе с SNr)"),
     Flag("prc_zone", "периринальная кора Samarth 2017 (между ассоциативной и EC)", "wiring", "partial",
          "Перенос сверен с NEURON (залпы ~1 Гц — свойство модели авторов). В мозге без фона авторов молчит; мозг "
          "с ней ~×10 медленнее.",
@@ -125,6 +136,8 @@ def value(cfg, key: str) -> bool:
         return cfg.min_column_neurons < 20000
     if key == "map_ee_sheet":
         return "hand" in cfg.map_ee_sheet
+    if key == "chat_chain":
+        return tuple(getattr(cfg, "only_areas", ())) == CHAT_CHAIN
     return bool(getattr(cfg, key))
 
 
@@ -138,6 +151,8 @@ def configure(cfg, flags: dict[str, bool]) -> None:
             cfg.min_column_neurons = SMALL_COLUMN if on else 20000
         elif key == "map_ee_sheet":
             cfg.map_ee_sheet = ("hand",) if on else ()
+        elif key == "chat_chain":
+            cfg.only_areas = CHAT_CHAIN if on else ()
         else:
             setattr(cfg, key, bool(on))
 

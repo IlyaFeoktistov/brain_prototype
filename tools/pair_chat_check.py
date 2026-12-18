@@ -104,6 +104,14 @@ def main(o: dict) -> None:
 
     def spy(self, rates, ms):
         # Диагностика прибора: максимум z и доли клеток каждого слова за ответ.
+        if getattr(self, "tiles", None) is not None:
+            # Моторная кора: z самого прибора (счёт спайков плитки), «доля» — частота плитки, Гц.
+            out = orig(self, rates, ms)
+            for w, z in getattr(self, "last_z", {}).items():
+                old = seen.get(w, (-1e9, 0.0, 0.0))
+                if z > old[0]:
+                    seen[w] = (z, float(rates[self.cells][self.pick[w]].mean()), self.mean[w])
+            return out
         for w, idx in self.pick.items():
             x = float((rates[self.cells][idx] * ms / 1000.0 >= 1.0).float().mean())
             p_ = min(max(self.mean[w], 1.0 / self.CELLS), 1.0 - 1.0 / self.CELLS)
@@ -161,6 +169,8 @@ def main(o: dict) -> None:
 
     Murmur.read = spy2
 
+    dump = []                                            # окна ответа: моторные плитки по окнам (wins=1)
+
     def tell(text):
         cortex.clear()
         memr.clear()
@@ -169,6 +179,8 @@ def main(o: dict) -> None:
         mot.clear()
         seen.clear()
         out = life.reply(text).split("\n")
+        if o.get("wins") == "1":
+            dump.append((text, {life.vocab[w]: list(v) for w, v in mot.items() if not life.vocab[w].startswith("_")}))
         diag = " | ".join(f"{life.vocab[w]} z{z:+.1f} доля {x:.2f} (фон {m:.2f})" for w, (z, x, m) in sorted(seen.items()))
         ctx = " | ".join(f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(cortex.items()) if not life.vocab[w].startswith("_"))
         print(f"> {text}\n" + "\n".join(x for x in out if x.startswith("ответ")) + f"\n  прибор: {diag}"
@@ -242,6 +254,10 @@ def main(o: dict) -> None:
             events.append((k * 100, tuple(life.murmur.above)))
     print(f"--- тишина {quiet / 1000:.0f} с: всплыло {len(events)} раз: "
           + ", ".join(f"{t / 1000:.1f} с {'+'.join(w)}" for t, w in events[:40]), flush=True)
+    if dump:
+        import json
+        with open(f"runs/speech_wins_s{cfg.seed}.json", "w") as f:
+            json.dump(dump, f, ensure_ascii=False)
     print(f"[{time.time() - t0:.0f} с]", flush=True)
 
 

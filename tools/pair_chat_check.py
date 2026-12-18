@@ -37,6 +37,9 @@ def main(o: dict) -> None:
     cfg.self_hearing = o.get("hear") == "1"               # мозг слышит себя: голос рта в порт слов (body.Mouth)
     cfg.efference_copy = o.get("copy") == "1"              # эфферентная копия: вход своего слова глушится, пока рот его говорит
     cfg.efference_gain = float(o.get("copy_gain", cfg.efference_gain))
+    cfg.pair_ca3_trace_ms = float(o.get("hold", cfg.pair_ca3_trace_ms))   # τ удержания слова в CA3, мс
+    cfg.ca3_btsp = o.get("btsp") == "1"                    # BTSP в CA3: связывание слов по очереди (окно секунд)
+    cfg.btsp_rate = float(o.get("btsp_rate", cfg.btsp_rate))
     cfg.va_current_off = o.get("va") == "0"                # va=0 — без подобранного тока VA (он против GPi)
     if o.get("snr"):
         k_, mv_ = o["snr"].split(":")
@@ -233,10 +236,15 @@ def main(o: dict) -> None:
     zm_ids = [w for w in range(len(life.vocab)) if not life.vocab[w].startswith("_")]
     print(f"до учёбы: {wsum()}", flush=True)
     b.plasticity = True
+    bw = getattr(cc, "words", None) if ca3 else None
     for k in range(int(o.get("reps", 6))):
+        if bw is not None and getattr(bw, "btsp_on", False):
+            bw.btsp_probe = [0.0, 0.0, 0.0]
         life.reply(o.get("pair1", "кошка+мяукает"))
         life.reply(o.get("pair2", "собака+лает"))
-        print(f"учёба {k + 1}: {wsum()} [{time.time() - t0:.0f} с]", flush=True)
+        probe = (f" | BTSP совпадение: от образов {bw.btsp_probe[0]:.3f}, от фона {bw.btsp_probe[1]:.3f}, "
+                 f"след макс. {bw.btsp_probe[2]:.1f} Гц") if bw is not None and bw.btsp_probe is not None else ""
+        print(f"учёба {k + 1}: {wsum()}{probe} [{time.time() - t0:.0f} с]", flush=True)
         if str(k + 1) in o.get("probe", "").split(","):
             b.plasticity = False
             tell("кошка")

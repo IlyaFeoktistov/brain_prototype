@@ -128,6 +128,12 @@ FLAGS: tuple[Flag, ...] = (
          "Через PV коры не вышло: плитка слова меньше радиуса торможения. Нужны speech_out и self_hearing.",
          "brain/body.py Mouth.copy_gain, brain/config.py efference_*, docs/ISSUES.md 50",
          replace="копия моторной команды в слуховой ствол и кору нейронами (Schneider 2018 — выучиваемое подавление ожидаемого звука)"),
+    Flag("ca3_btsp", "BTSP в памяти пар CA3: слова, сказанные по очереди, связываются (окно секунд)", "wiring",
+         "not_debugged",
+         "STDP CA3 авторов видит только перекрытие удержания (~0.5 с) — пара по очереди не выучивается. BTSP: след "
+         "клетки (1.7 с) × сигнал звучащего слова (0.4 с), рост к потолку (Bittner 2017, Milstein 2021). Нужен pair_ca3.",
+         "brain/word_ca3.py WordCA3.btsp, brain/config.py btsp_*, docs/ISSUES.md 61",
+         replace="BTSP в CA1/CA3 гиппокампа по данным: плато от входа EC, вход — EC → DG → CA3"),
     Flag("chat_chain", "мозг только из зон пути чата (кора, CA3, BG, таламус VA/VLa, моторная кора)", "wiring",
          "partial",
          "Собирается только путь чата, как в опытах (tools/pair_chat_check.py only=...): ×5 быстрее целого мозга, "

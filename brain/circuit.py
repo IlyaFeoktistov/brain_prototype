@@ -402,6 +402,7 @@ class TypedCircuit:
         self.stdp = st
         self.follow_brain = True
         self.clock_ms = 0.0
+        self.clock_hook = None              # пластичность на шкале секунд (BTSP, brain/word_ca3.py) — каждый кусок
 
     def add_spike_input(self, pre_cells: torch.Tensor, k: int, psp_mv: float, tau_ms: float,
                         fac: tuple | None, rest_hz: float) -> None:
@@ -589,6 +590,8 @@ class TypedCircuit:
 
         if self.stdp is None:
             return
+        if self.clock_hook is not None:
+            self.clock_hook(steps)
         before = self.clock_ms
         self.clock_ms += steps * self.dt
         if int(self.clock_ms // self.update_ms + 1e-9) > int(before // self.update_ms + 1e-9):

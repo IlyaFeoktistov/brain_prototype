@@ -405,26 +405,41 @@ const ORGANS = [
   { key: "words", title: "порт слов (слово включает популяцию в смысловой коре)", hint: "вход и выход чата словами, без глаза и руки" },
 ];
 
+// Рабочий мозг чата — как в опытах пути чата (tools/pair_chat_check.py, ROADMAP «Порядок сборки»): голый мозг
+// 81 тыс. малыми колонками, только порт слов, зоны пути чата, память пар CA3 → BG → таламус → рот, слышит себя
+// с эфферентной копией; развитие 5 с. Открыл форму — сразу «Создать».
+const CHAT_NEURONS = 81000;
+const CHAT_DEVELOP_S = 5;
+const CHAT_FLAGS: Record<string, boolean> = {
+  circuit_fp32: true, small_columns: true, chat_chain: true, pair_ca3: true, bg_words: true, bg_hippo: true,
+  bg_gpe_snr_diffuse: true, speech_out: true, self_hearing: true, efference_copy: true,
+};
+const CHAT_ORGANS: Record<string, boolean> = { eye: false, ear: false, hand: false, words: true };
+
 export function Chooser({ brains, onClose, info }: { brains: Brains; onClose?: () => void; info: (text: string) => void }) {
   const [name, setName] = useState("");
-  const [neurons, setNeurons] = useState(brains.minNeurons);
-  // По умолчанию — рабочий мозг (тот, с которым идут опыты), если его файлы на месте.
-  const [preset, setPreset] = useState<string>(brains.presets.find((p) => p.ready)?.name ?? "");
+  const [neurons, setNeurons] = useState(CHAT_NEURONS);
+  // По умолчанию — рабочий мозг чата (голый, CHAT_FLAGS); пресет зрительного пути — выбором в «сборка».
+  const [preset, setPreset] = useState<string>("");
   const [preview, setPreview] = useState<{ total: number; min: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [seed, setSeed] = useState(1);
   // Быстрые сети зон (circuit_fp32) — по умолчанию включены: точность сверена, мозг в 2 раза быстрее.
-  const [chosen, setChosen] = useState<Record<string, boolean>>({ circuit_fp32: true });
+  const [chosen, setChosen] = useState<Record<string, boolean>>(CHAT_FLAGS);
   // Что включать в мозг (органы, BrainConfig.organs): минимум для чата — порт
   // слов; весь мозг — глаз, ухо, рука и порт слов.
-  const [organs, setOrgans] = useState<Record<string, boolean>>({ eye: true, ear: true, hand: true, words: true });
+  const [organs, setOrgans] = useState<Record<string, boolean>>(CHAT_ORGANS);
   // Развитие при создании (brain/develop.py): N с гомеостаза на тишине сдвигают
   // фон клеток под собранную анатомию. У пресета — вместо сохранённых сдвигов,
   // которые после правок анатомии ложатся по номеру на чужие клетки.
   // По умолчанию включено: сохранённые сдвиги пресета после роста гиппокампа
   // легли на чужие клетки (буквы 8/20 против 14/20 с развитием, DESIGN 2026-11-23).
   const [develop, setDevelop] = useState(true);
-  const [developS, setDevelopS] = useState(30);
+  const [developS, setDevelopS] = useState(CHAT_DEVELOP_S);
+  const chatDefaults = () => {
+    setPreset(""); setNeurons(CHAT_NEURONS); setChosen(CHAT_FLAGS); setOrgans(CHAT_ORGANS);
+    setDevelop(true); setDevelopS(CHAT_DEVELOP_S);
+  };
   const chosenOrgans = ORGANS.filter((o) => organs[o.key]).map((o) => o.key);
   const small = !preset && !!chosen.small_columns;
   const flagsShown = brains.flags.filter((f) => !(preset && f.key === "small_columns"));
@@ -467,6 +482,7 @@ export function Chooser({ brains, onClose, info }: { brains: Brains; onClose?: (
             `создаю ${name}${develop ? ` (развитие ${developS} с)` : ""}`);
         }}>
           <label>имя <input value={name} onChange={(e) => setName(e.target.value)} placeholder="например, первый" /></label>
+          <p><button type="button" onClick={chatDefaults} title="голый мозг 81 тыс., только слова, зоны пути чата, рабочие флаги речи (как в опытах); развитие 5 с">рабочий мозг чата</button></p>
           <label>сборка <select value={preset} onChange={(e) => {
             setPreset(e.target.value);
             const p = brains.presets.find((q) => q.name === e.target.value);
@@ -506,7 +522,7 @@ export function Chooser({ brains, onClose, info }: { brains: Brains; onClose?: (
               </label>
             ))}
             {preset && !organs.eye && <p className="muted">Пресет подогнан под зрительный путь — без глаза выберите голый мозг.</p>}
-            {!organs.eye && <p className="muted">Без глаза мозг живёт и виден на карте; чат словами в вебе — следующим шагом.</p>}
+            {!organs.eye && <p className="muted">Без глаза мозг живёт и виден на карте; чат словами — с флагами речи (кнопка «рабочий мозг чата»).</p>}
           </fieldset>
           <fieldset className="flags">
             <legend>Развитие</legend>
@@ -525,7 +541,7 @@ export function Chooser({ brains, onClose, info }: { brains: Brains; onClose?: (
             {develop && preset && <p className="muted">Вместо сохранённых сдвигов пресета — свои, под текущую анатомию.</p>}
           </fieldset>
           <fieldset className="flags">
-            <legend>Флаги (опыты; по умолчанию всё выключено — как в пресете)</legend>
+            <legend>Флаги (по умолчанию — рабочие флаги чата; у пресета зрения — выключить)</legend>
             {flagsShown.map((f) => (
               <FlagRow key={f.key} flag={f} checked={!!chosen[f.key]} onChange={(on) => setChosen({ ...chosen, [f.key]: on })} />
             ))}

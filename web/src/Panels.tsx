@@ -412,7 +412,7 @@ const CHAT_NEURONS = 81000;
 const CHAT_DEVELOP_S = 5;
 const CHAT_FLAGS: Record<string, boolean> = {
   circuit_fp32: true, small_columns: true, chat_chain: true, pair_ca3: true, bg_words: true, bg_hippo: true,
-  bg_gpe_snr_diffuse: true, speech_out: true, self_hearing: true, efference_copy: true,
+  bg_gpe_snr_diffuse: true, bg_channel_scaling: true, speech_out: true, self_hearing: true, efference_copy: true,
 };
 const CHAT_ORGANS: Record<string, boolean> = { eye: false, ear: false, hand: false, words: true };
 

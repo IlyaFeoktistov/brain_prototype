@@ -30,7 +30,8 @@ def main(o: dict) -> None:
     flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3, "bg_words": bg,
                           "bg_hippo": bg and o.get("hippo") == "1",
                           "bg_gpe_snr_diffuse": bg and o.get("diffuse", "1") == "1",
-                          "speech_out": bg and o.get("speech") == "1"})         # речевой выход: SNr → VA/VLa → моторная  # diffuse=0 — GPe→SNr по каналам
+                          "speech_out": bg and o.get("speech") == "1",
+                          "bg_channel_scaling": bg and o.get("scale") == "1"})         # речевой выход: SNr → VA/VLa → моторная  # diffuse=0 — GPe→SNr по каналам
     cfg.pair_memory_gain = float(o.get("gain", cfg.pair_memory_gain))
     cfg.pair_ca3_gain = float(o.get("ca3_gain", cfg.pair_ca3_gain))
     cfg.bg_channel_rate = o.get("rate", "1") == "1"       # rate=0 — прежний прямой вход плиток в каналы BG
@@ -85,7 +86,26 @@ def main(o: dict) -> None:
             for w in range(n_ch):
                 print(f"    {w:2d}: {float(r[tl[w]].mean()):5.2f} / {float(m1ch[w]):5.2f} / {float(ch[w]):5.1f}", flush=True)
             x = torch.stack([m1ch, ch])
+            if getattr(z, "channel_scaling", False):
+                gn = z.channel_gain
+                print(f"  масштаб входа каналов: мин {float(gn.min()):.2f}, медиана {float(gn.median()):.2f}, макс "
+                      f"{float(gn.max()):.2f}", flush=True)
             print(f"  корреляция MSN D1 — SNr по каналам {float(torch.corrcoef(x)[0, 1]):+.2f}", flush=True)
+            if o.get("rest2") == "1":
+                # Второе окно покоя: разброс плиток — постоянный (клетки плитки разные) или колебания во времени?
+                r2 = b.observe(3000.0, None)
+                t1 = torch.stack([r[c].mean() for c in tl])
+                t2 = torch.stack([r2[c].mean() for c in tl])
+                ch2 = torch.stack([r2[a.start + torch.arange(w, a.size, n_ch, device=r2.device)].mean()
+                                   for w in range(n_ch)])
+                print(f"  окно 2: корр. плиток с окном 1 {float(torch.corrcoef(torch.stack([t1, t2]))[0, 1]):+.2f}, "
+                      f"SNr каналов {float(torch.corrcoef(torch.stack([ch, ch2]))[0, 1]):+.2f}; SNr мин "
+                      f"{float(ch2.min()):.1f}, медиана {float(ch2.median()):.1f}", flush=True)
+                # Частота каждой клетки плиток: постоянная ли разница клеток (корр. клеток между окнами).
+                cells = torch.cat(list(tl))
+                print(f"  клетки плиток: корр. частот между окнами {float(torch.corrcoef(torch.stack([r[cells], r2[cells]]))[0, 1]):+.2f}, "
+                      f"разброс плиток σ {float(t1.std()):.2f} Гц против пуассона σ "
+                      f"{float((t1.mean() / (len(tl[0]) * 3.0)).sqrt()):.2f}", flush=True)
             cort = r[torch.cat([s.reshape(-1) for s in z.cortex_src]).unique()]
             print(f"  пул коры: {float(cort.mean()):.2f} Гц (K под {z.cortex_rest_hz:.2f}); пик синапсов за подшаг "
                   f"{int(z.syn_peak)}, спайков {int(z.spike_peak)}", flush=True)
@@ -262,13 +282,15 @@ def main(o: dict) -> None:
     memr.clear()
     snr.clear()
     mot.clear()
+    cortex.clear()
     for k in range(int(quiet / 100)):
         life.live(100.0)
         if life.murmur.above:
             events.append((k * 100, tuple(life.murmur.above)))
     if quiet > 0:
         # Сам вспоминает? Ансамбли памяти (и SNr, моторная) по окнам 100 мс тишины: всплески выученных слов.
-        for name, d in (("ансамбли памяти", memr), ("SNr каналов", snr), ("моторная плиток", mot)):
+        for name, d in (("кора L2/3 плиток", cortex), ("ансамбли памяти", memr), ("SNr каналов", snr),
+                        ("моторная плиток", mot)):
             parts = []
             for w, v in sorted(d.items()):
                 if life.vocab[w].startswith("_") or not v:
@@ -278,6 +300,22 @@ def main(o: dict) -> None:
                 parts.append(f"{life.vocab[w]} ср {float(t.mean()):.1f} макс {float(t.max()):.1f} "
                              f"{'окон <10 Гц' if name == 'SNr каналов' else 'окон >5 Гц'} {hi}")
             print(f"  тишина, {name}: " + " | ".join(parts), flush=True)
+        if bg:
+            # Откуда провал SNr канала в тишине: корр. по окнам с корой плитки и с ансамблем памяти (вход D1).
+            parts = []
+            for w in sorted(snr):
+                if life.vocab[w].startswith("_") or len(snr[w]) < 3:
+                    continue
+                s_ = torch.tensor(snr[w])
+                cc_ = float(torch.corrcoef(torch.stack([s_, torch.tensor(cortex[w])]))[0, 1])
+                cm_ = float(torch.corrcoef(torch.stack([s_, torch.tensor(memr[w])]))[0, 1])
+                parts.append(f"{life.vocab[w]} кора {cc_:+.2f} память {cm_:+.2f}")
+            print("  тишина, корр. SNr канала по окнам: " + " | ".join(parts), flush=True)
+            zb = b.circuits["bg_pfc"]
+            if getattr(zb, "channel_scaling", False):
+                print("  масштаб входа каналов: " + " | ".join(
+                    f"{life.vocab[w]} {float(zb.channel_gain[w]):.2f}" for w in sorted(snr)
+                    if not life.vocab[w].startswith("_")), flush=True)
     print(f"--- тишина {quiet / 1000:.0f} с: всплыло {len(events)} раз: "
           + ", ".join(f"{t / 1000:.1f} с {'+'.join(w)}" for t, w in events[:40]), flush=True)
     if dump:

@@ -172,7 +172,8 @@ class LindahlZone:
     def __init__(self, net: dict, area, dt: float, device: torch.device, generator: torch.Generator,
                  cortex_cells: torch.Tensor, vta_cells: torch.Tensor | None = None, vta_rest_hz: float = 4.5,
                  word_tiles: list[torch.Tensor] | None = None, hippo_words: list[torch.Tensor] | None = None,
-                 hippo_share: float = 0.25, hippo_rest_hz: float = 0.42, channel_rate: bool = True):
+                 hippo_share: float = 0.25, hippo_rest_hz: float = 0.42, channel_rate: bool = True,
+                 channel_scaling: bool = False):
         self.area, self.device, self.dt = area, device, dt
         self.substeps = round(dt / DT)
         if abs(self.substeps * DT - dt) > 1e-9:
@@ -283,8 +284,12 @@ class LindahlZone:
                 self.hip_size = hsizes.to(device, torch.float64)
             import math
             self.rate_keep = math.exp(-dt / self.RATE_TAU_MS)
+            # Масштаб входа кора → MSN канала (cfg.bg_channel_scaling): множитель частоты плитки, гомеостаз ведёт
+            # среднюю частоту плитки × множитель к частоте покоя, под которую взяты K (cortex_rest_hz).
+            self.channel_gain = torch.ones(n_ch, dtype=torch.float64, device=device)
         else:
             self.cortex_direct = [True] * len(CORTEX_INPUTS)
+        self.channel_scaling = bool(channel_scaling and self.channel_rate)
 
         # --- этап «в»: пластичные синапсы кора → MSN (Stde), дофамин от VTA мозга ---
         self.pool = pool.to(device)
@@ -366,6 +371,7 @@ class LindahlZone:
         out["da"], out["s_pre"] = self.da.clone(), self.s_pre.clone()
         if self.channel_rate:
             out["tile_frac"], out["hip_frac"] = self.tile_frac.clone(), self.hip_frac.clone()
+            out["channel_gain"] = self.channel_gain.clone()
         for p, r in self.stde.items():
             out.update({f"stde_{p}_{k}": getattr(r, k).clone() for k in Stde.STATE})
         return out
@@ -382,6 +388,8 @@ class LindahlZone:
         if self.channel_rate and "tile_frac" in state:
             self.tile_frac.copy_(state["tile_frac"])
             self.hip_frac.copy_(state["hip_frac"])
+            if "channel_gain" in state:
+                self.channel_gain.copy_(state["channel_gain"])
         if "da" in state:
             self.da.copy_(state["da"])
             self.s_pre.copy_(state["s_pre"])
@@ -459,6 +467,24 @@ class LindahlZone:
         val = c.to(torch.float64) * n.in_w
         self.ring.index_add_(0, base, val.to(self.ring.dtype))
 
+    # Шаг масштаба входа канала за окно гомеостаза при силе 1 (развитие): доля логарифма ошибки. 0.5 — сходится за
+    # ~5 окон развития (как сдвиг фона мозга, homeostasis_avg_windows 5) [своё: скорость ускоренного развития];
+    # пределы — ×0.25…×4 [своё: регулятор в упоре — диагноз, feedback-self-regulation].
+    SCALE_STEP = 0.5
+    SCALE_RANGE = (0.25, 4.0)
+
+    def homeostasis_update(self, rates: torch.Tensor, strength: float = 1.0) -> None:
+        """Масштабирование синапсов кора → MSN канала по средним частотам окон (rates — средние мозга, Гц)."""
+
+        if not self.channel_scaling:
+            return
+        n_ch = self.channel_gain.numel()
+        tile = torch.zeros(n_ch, dtype=torch.float64, device=self.device).index_add_(
+            0, self.tile_of, rates.index_select(0, self.tile_cells).to(torch.float64)) / self.tile_size
+        drive = tile * self.channel_gain
+        step = self.SCALE_STEP * strength * torch.log((self.cortex_rest_hz + 0.5) / (drive + 0.5))
+        self.channel_gain.mul_(torch.exp(step)).clamp_(*self.SCALE_RANGE)
+
     def cortex_counts(self, brain_spikes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Спайки попугаев коры за прошлый шаг мозга [1, входов] и прибавка выученных весов (или None)."""
 
@@ -473,7 +499,7 @@ class LindahlZone:
             f = torch.zeros(n_ch, dtype=torch.float64, device=self.device).index_add_(
                 0, self.tile_of, s.index_select(0, self.tile_cells)) / self.tile_size
             self.tile_frac.mul_(self.rate_keep).add_(f * (1.0 - self.rate_keep))
-            lam = self.rate_k * self.tile_frac.index_select(0, self.rate_ch)
+            lam = self.rate_k * (self.tile_frac * self.channel_gain).index_select(0, self.rate_ch)
             if self.hip_cells is not None:
                 fh = torch.zeros(n_ch, dtype=torch.float64, device=self.device).index_add_(
                     0, self.hip_of, s.index_select(0, self.hip_cells)) / self.hip_size

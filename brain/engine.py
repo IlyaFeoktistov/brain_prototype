@@ -3209,7 +3209,8 @@ class SpikingBrain:
                     hippo = [m + ca3.first for m in ca3.words.members]
                 c = LindahlZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex,
                                 vta_cells, anatomy.RATES_HZ["vta"], word_tiles=tiles, hippo_words=hippo,
-                                channel_rate=getattr(self.cfg, "bg_channel_rate", True))
+                                channel_rate=getattr(self.cfg, "bg_channel_rate", True),
+                                channel_scaling=bool(getattr(self.cfg, "bg_channel_scaling", False)))
                 if hippo is not None:
                     print(f"BG: вход C1 канала — кора / гиппокамп {c.cortex_k['C1']} клеток", flush=True)
             else:
@@ -4702,6 +4703,12 @@ class SpikingBrain:
         new = (self.homeo_shift + torch.where(on, step, 0.0)).clamp(-cfg.homeostasis_max_mv, cfg.homeostasis_max_mv)
         self.bias[: self.n] += new - self.homeo_shift
         self.homeo_shift = new
+        # Зоны со своей моделью клеток — свой гомеостаз по тем же средним частотам (BG: масштаб входа каналов).
+        # Сила шага — доля шага развития (медленный гомеостаз жизни делит шаг, server.SLOW_HOMEO).
+        strength = cfg.homeostasis_step_mv / type(cfg).homeostasis_step_mv
+        for c in self.circuits.values():
+            if hasattr(c, "homeostasis_update"):
+                c.homeostasis_update(self.homeo_rate, strength)
 
     def silence(self, area: str) -> None:
         """

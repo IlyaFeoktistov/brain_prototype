@@ -32,12 +32,12 @@ CURRENT_PA = 10000.0                      # ток клетки образа у 
 
 class WordCA3:
     def __init__(self, c, word_l4: list[torch.Tensor], word_l23: list[torch.Tensor], decay_m: torch.Tensor,
-                 seed: int, trace_ms: float = TAU_TRACE):
+                 seed: int, trace_ms: float = TAU_TRACE, pattern: int = 0):
         self.c, self.device, self.dt = c, c.device, c.dt
         self.trace_decay = math.exp(-self.dt / trace_ms)           # удержание слова: держится ~0.66·trace_ms
         dev = self.device
         npc = c.size[c.names[0]]
-        self.pattern = max(1, round(AUTHORS_ASSEM * npc / AUTHORS_PC))
+        self.pattern = pattern if pattern > 0 else max(1, round(AUTHORS_ASSEM * npc / AUTHORS_PC))
         n_words = len(word_l4)
         if n_words * self.pattern > npc:
             raise ValueError(f"память пар CA3: {n_words} слов × {self.pattern} клеток > {npc} PC")
@@ -59,6 +59,9 @@ class WordCA3:
         self.btsp_on = False
         self.btsp_probe = None
         self.force = torch.zeros(c.n, device=dev)
+        # Электрод опыта (tools/pair_chat_check.py kick=): клетки с 1 получают ток авторов на один шаг, затем сброс.
+        # Тензором, а не подменой метода: шаг мозга собран torch.compile.
+        self.kick = torch.zeros(c.n, device=dev)
         # Выход: у клетки L2/3 плитки слова K_OUT входов от клеток его образа (номера клеток мозга).
         src, dst = [], []
         for w in range(n_words):
@@ -86,7 +89,8 @@ class WordCA3:
         self.rate_pad[:-1] = torch.maximum(strong, held)
         self.heard_pad[:-1] = (strong > 0).float()
         p = self.rate_pad.index_select(0, self.word_of) * self.dt
-        self.force.copy_((torch.rand(self.c.n, device=self.device) < p).float() * CURRENT_PA)
+        self.force.copy_(torch.maximum((torch.rand(self.c.n, device=self.device) < p).float(), self.kick) * CURRENT_PA)
+        self.kick.zero_()
         return self.force
 
     def enable_btsp(self, tau_et_ms: float, tau_is_ms: float, rate: float) -> None:

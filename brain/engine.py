@@ -3239,7 +3239,8 @@ class SpikingBrain:
                 from brain.word_ca3 import WordCA3
 
                 c.words = WordCA3(c, word_tiles(self, "L4"), word_tiles(self, "L23"), self.decay_m, self.cfg.seed,
-                                  getattr(self.cfg, "pair_ca3_trace_ms", 2000.0))
+                                  getattr(self.cfg, "pair_ca3_trace_ms", 2000.0),
+                                  pattern=int(getattr(self.cfg, "pair_ca3_pattern", 0)))
                 c.drive = c.words.drive
                 g = float(getattr(self.cfg, "pair_ca3_gain", 1.0))
                 c.a_plus, c.a_minus = c.a_plus * g, c.a_minus * g

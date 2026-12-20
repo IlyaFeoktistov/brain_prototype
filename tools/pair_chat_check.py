@@ -39,6 +39,7 @@ def main(o: dict) -> None:
     cfg.efference_copy = o.get("copy") == "1"              # эфферентная копия: вход своего слова глушится, пока рот его говорит
     cfg.efference_gain = float(o.get("copy_gain", cfg.efference_gain))
     cfg.pair_ca3_trace_ms = float(o.get("hold", cfg.pair_ca3_trace_ms))   # τ удержания слова в CA3, мс
+    cfg.pair_ca3_pattern = int(o.get("pattern", 0))         # клеток в образе слова CA3 (0 — доля авторов)
     cfg.ca3_btsp = o.get("btsp") == "1"                    # BTSP в CA3: связывание слов по очереди (окно секунд)
     cfg.btsp_rate = float(o.get("btsp_rate", cfg.btsp_rate))
     cfg.va_current_off = o.get("va") == "0"                # va=0 — без подобранного тока VA (он против GPi)
@@ -50,11 +51,17 @@ def main(o: dict) -> None:
     cfg.size = "81000"
     cfg.event_overflow = "warn"
     cfg.save_path = f"runs/pair_chat_s{cfg.seed}.pt"
-    mind = Mind(cfg)
+    # learned=1: мозг после учёбы сохраняется в runs/learned_s<зерно>.pt; есть файл — грузится, учёба пропускается.
+    import os
+    learned_path = f"runs/learned_s{cfg.seed}{o.get('tag', '')}.pt"
+    loaded = o.get("learned") == "1" and os.path.exists(learned_path)
+    mind = Mind.load(learned_path) if loaded else Mind(cfg)
     mind.cfg.autosave = False
     b = mind.brain
-    print(f"собран: {b.n:,} нейронов, зоны {', '.join(b.areas)} [{time.time() - t0:.0f} с]", flush=True)
-    develop(mind, float(o.get("develop", 5)))
+    print(f"{'загружен ' + learned_path if loaded else 'собран'}: {b.n:,} нейронов, зоны {', '.join(b.areas)} "
+          f"[{time.time() - t0:.0f} с]", flush=True)
+    if not loaded:
+        develop(mind, float(o.get("develop", 5)))
     if o.get("rest_only") == "1":
         r = b.observe(3000.0, None)
         for name, a in b.areas.items():
@@ -257,7 +264,7 @@ def main(o: dict) -> None:
     print(f"до учёбы: {wsum()}", flush=True)
     b.plasticity = True
     bw = getattr(cc, "words", None) if ca3 else None
-    for k in range(int(o.get("reps", 6))):
+    for k in range(0 if loaded else int(o.get("reps", 6))):
         if bw is not None and getattr(bw, "btsp_on", False):
             bw.btsp_probe = [0.0, 0.0, 0.0]
         life.reply(o.get("pair1", "кошка+мяукает"))
@@ -270,12 +277,36 @@ def main(o: dict) -> None:
             tell("кошка")
             b.plasticity = True
     b.plasticity = False
+    if o.get("learned") == "1" and not loaded:
+        mind.save(learned_path)
+        print(f"сохранён {learned_path}", flush=True)
     for _ in range(50):
         life.live(100.0)                                 # окнами 100 мс, как живой режим: фон прибора по окнам
     z = b.circuits["ca3" if ca3 else "pair_memory"]
     print(f"--- после учёбы (потеряно спайки/LTP {int(z.dropped)}/{int(z.stdp_dropped)}) [{time.time() - t0:.0f} с]", flush=True)
     for q in ("кошка", "собака", "рыба", "кошка", "собака"):
         tell(q)
+    if o.get("kick") and ca3:
+        # Порог зажигания выученного ансамбля: толчок k клеток образа «кошка» током авторов на один шаг (как
+        # случайный синхронный залп нескольких PC, с которого начинается острая волна CA3 — de la Prida et al. 2006,
+        # https://doi.org/10.1523/JNEUROSCI.4277-05.2006 [сверить]); смотрим ансамбли «кошка» и «мяукает» 0.5 с.
+        bw_ = cc.words
+        ids = {life.vocab[x]: x for x in zm_ids}
+        kc, km, ks = ids["кошка"], ids["мяукает"], ids["собака"]
+        gk = torch.Generator().manual_seed(5)
+        for k in [int(x) for x in o["kick"].split(",")]:
+            for rep in range(3):
+                for _ in range(10):
+                    life.live(100.0)                     # 1 с тишины до толчка
+                memr.clear()
+                if k > 0:
+                    m_ = bw_.members[kc]
+                    bw_.kick[m_[torch.randperm(len(m_), generator=gk)[:k].to(m_.device)]] = 1.0
+                for _ in range(5):
+                    life.live(100.0)
+                row = " | ".join(f"{n_} " + " ".join(f"{v:4.1f}" for v in memr.get(w_, []))
+                                 for n_, w_ in (("кошка", kc), ("мяукает", km), ("собака", ks)))
+                print(f"  толчок {k:2d} кл., проба {rep + 1}: ансамбли по 100 мс, Гц: {row}", flush=True)
     # Этап 3 «сам вспоминает»: тишина, прибор пишет всплывшее (все слова выше порога за окно 100 мс).
     quiet = float(o.get("quiet", 20_000))
     events = []

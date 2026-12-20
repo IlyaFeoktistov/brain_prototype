@@ -34,13 +34,25 @@ P_PP = 0.1
 # в среднем 225, но размазан по дорожке, а у клетки слова весь — в своей группе: при 225 события 2.7/с и в мозге
 # ~40% тишины, ответы на вопросы тонут в чужом повторе (runs/ecker_chat2_s1.log). Стенд tools/ecker_words.py
 # (runs/ecker_norm_sweep_s1.log): ≤ 180 — событий нет, 190 — 0.7/с по 83 мс, 200 — 2.1/с, 212 — 2.4/с. Наяву в
-# покое острые волны ~0.5–2/с (Buzsáki 2015, https://doi.org/10.1002/hipo.22488) → 190. Сила события от
-# нормировки не зависит (~100 Гц, ~9 спайков на клетку; у живых 1–2) — свойство «слово = группа», долг.
-NORM_NS = 190.0
+# покое острые волны ~0.5–2/с (Buzsáki 2015, https://doi.org/10.1002/hipo.22488) → 190 на стенде. В мозге учёба
+# наяву собирает вход клетки в своей паре плотнее (76% против 58% на стенде) — при 190 в тишине 7.7 события/с
+# (runs/ecker_chat3_s1.log). Масштаб выученных весов на мозге (runs/ecker_wscale_s1.log): ×0.85 — 3.5/с, ×0.8 —
+# 0.6/с и ответы 5/5, ×0.75 — событий нет → 190 × 0.8 = 152. Учёба при 152 собирает пару ещё плотнее: 3.4/с
+# (runs/ecker_chat4_s1.log); её веса ×0.95 — 0.9/с, ×0.9 — 0.05/с (runs/ecker4_wscale_s1.log) → 152 × 0.95 = 144.
+# Порог крутой и сдвигается учёбой — долг: саморегуляция частоты (острые волны ослабляют свои синапсы, Norimoto
+# 2018, https://doi.org/10.1126/science.aao0702). Сила события от нормировки не зависит (~100 Гц, ~9 спайков на
+# клетку; у живых 1–2) — свойство «слово = группа», долг.
+NORM_NS = 144.0
 GROUP = 125                      # PC на слово: 32 слова — половина сети (у авторов 50% — клетки места)
 # Добавочные мшистые волокна клеткам звучащего слова, Гц [подобрано]: группа — 19.3 Гц, как клетки места авторов в
 # поле (20 Гц, generate_spike_train.py); 60 → 8.5, 100 → 13.6, 200 → 24 Гц, прочие 0.3 (ядро зоны, 2026-12-20).
 MF_WORD_HZ = 150.0
+# Ослабление PC → PC, пока слово звучит или удерживается (вовлечённость: ацетилхолин выше, тета; острые волны —
+# в спокойствии, наяву при деле почти нет — Buzsáki 2015; ACh подавляет их — Vandecasteele et al. 2014) [подобрано]:
+# порог спонтанных событий резкий (нормировка ≤ 180 нС — нет, 190 — 0.7/с, tools/ecker_words.py), ×0.9 (~171 нС)
+# — ниже порога; вспоминание по подсказке держится на мшистых звучащего слова. Без него в ответ вклинивался повтор
+# чужой пары («собака» → «лает собака мяукает кошка», runs/ecker_abl_hip_s1.log).
+ENGAGE_SUPPRESSION = 0.1
 MAX_FIRED = 256                  # выстреливших PC за подшаг 0.1 мс (больше — потеря, счёт dropped)
 
 
@@ -142,6 +154,7 @@ class EckerZone:
         # (кошка→собака 3.7 нС против 5 внутри пары, runs/ecker_chat_s1.log). Упрощение, как у CA3 Kopsick: уровень
         # ACh — по учёбе зоны, не по новизне (ISSUES 61).
         self.encode_scale = 1.0 - float(ach_suppression)
+        self.engage_scale = torch.ones((), device=device)       # 1 − ENGAGE_SUPPRESSION, пока слово звучит/держится
         self.dropped = torch.zeros((), dtype=torch.long, device=dev)
         self.stdp_dropped = torch.zeros((), dtype=torch.long, device=dev)
         self.words = Words(len(word_l4), word_l4, word_l23, decay_m, seed, dev, trace_ms) if word_l4 else None
@@ -195,7 +208,7 @@ class EckerZone:
         # PC → PC по событиям: строки пришедших (вес на момент прихода).
         self.x_pp.zero_()
         self.x_pp.index_add_(0, self.out_post[arrived].reshape(-1), self.w.view(-1, self.D)[arrived].reshape(-1))
-        self.pc_e.add(self.x_pp[:N_PC] * (self.encode_scale if learn else 1.0))
+        self.pc_e.add(self.x_pp[:N_PC] * (self.encode_scale if learn else self.engage_scale))
         for ring, d, spk in ((self.ring_ip, self.d_ip, spk_pc), (self.ring_pi, self.d_pi, spk_bc),
                              (self.ring_ii, self.d_ii, spk_bc)):
             j = (self.tick % d).view(1)
@@ -238,6 +251,7 @@ class EckerZone:
         base = RATE_MF * DT * 1e-3
         if self.words is not None:
             on = self.words.active(brain_spikes, self.dt)
+            self.engage_scale.copy_(1.0 - ENGAGE_SUPPRESSION * self.words.on_pad[:-1].max())
             mf_p = base + on * (MF_WORD_HZ * DT * 1e-3)
             mf_p = torch.maximum(mf_p, self.words.kick)      # электрод: вход MF на первом подшаге
         else:

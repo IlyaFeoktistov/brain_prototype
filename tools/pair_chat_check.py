@@ -30,7 +30,7 @@ def main(o: dict) -> None:
     bg = o.get("bg") == "1"                                # каналы BG — слова (шаг 4, cfg.bg_words)
     flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3 and not ecker,
                           "ca3_ecker": ecker, "bg_words": bg,
-                          "bg_hippo": bg and o.get("hippo") == "1",
+                          "bg_hippo": bg and o.get("hippo") == "1" and not ecker,   # с Ecker вспомненное идёт через кору
                           "bg_gpe_snr_diffuse": bg and o.get("diffuse", "1") == "1",
                           "speech_out": bg and o.get("speech") == "1",
                           "bg_channel_scaling": bg and o.get("scale") == "1"})         # речевой выход: SNr → VA/VLa → моторная  # diffuse=0 — GPe→SNr по каналам
@@ -320,8 +320,13 @@ def main(o: dict) -> None:
         cc.words.out_w.zero_()                       # память → кора: выход CA3 в L2/3 плиток
     if "hippo_bg" in abl and "bg_pfc" in b.circuits:
         b.circuits["bg_pfc"].rate_kh.zero_()         # гиппокамп → стриатум (вход D1 канала)
+    if "hear" in abl:
+        cfg.self_hearing = mind.cfg.self_hearing = False   # не слышит себя
     if "copy" in abl:
         cfg.efference_copy = mind.cfg.efference_copy = False
+    if o.get("wscale") and ecker:
+        cc.w.mul_(float(o["wscale"]))                 # веса PC → PC выученного мозга × (как нормировка × wscale)
+        print(f"веса PC → PC × {o['wscale']}", flush=True)
     if abl:
         print(f"абляции: {', '.join(sorted(abl))}", flush=True)
     questions = tuple(o["ask"].split(",")) if o.get("ask") else ("кошка", "собака", "рыба", "кошка", "собака")

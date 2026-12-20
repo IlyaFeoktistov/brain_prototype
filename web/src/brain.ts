@@ -92,6 +92,10 @@ export interface FlagInfo {
   where: string;
   // Упрощение: каким настоящим блоком мозга заменить (пусто — не упрощение).
   replace: string;
+  // Докуда проверен: стенд / в мозге / экзамен-чат (пусто — не проверялся ступенями).
+  stage: "" | "bench" | "brain" | "exam";
+  // Какой опыт снимет упрощение.
+  removeTest: string;
   value?: boolean;
 }
 

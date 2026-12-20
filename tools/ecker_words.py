@@ -146,7 +146,14 @@ def main(o: dict) -> None:
                 ev_t.append((a, k))
         k += 1
     rates = c / np.array([gsize] * 32 + [max(1, N_PC - 32 * gsize)]) * 1000.0
-    print(f"событий ≥ 30 мс: {len(ev_t)}", flush=True)
+    if ev_t:
+        ins = np.array([rates[a:b, [0, 1, 3, 4]].max(1).mean() for a, b in ev_t])
+        dur = np.array([b - a for a, b in ev_t])
+        print(f"событий ≥ 30 мс: {len(ev_t)} ({len(ev_t) / (ms / 1000):.1f}/с), длительность {dur.mean():.0f} мс, "
+              f"клетки группы в событии {ins.mean():.0f} Гц (~{ins.mean() * dur.mean() / 1000:.1f} спайка на событие)",
+              flush=True)
+    else:
+        print("событий нет", flush=True)
     for a, b in ev_t[:30]:
         r = rates[a:b].mean(0)
         top = np.argsort(-r[:32])[:4]

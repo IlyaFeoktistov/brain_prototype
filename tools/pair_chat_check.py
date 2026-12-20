@@ -289,8 +289,16 @@ def main(o: dict) -> None:
     for k in range(0 if loaded else int(o.get("reps", 6))):
         if bw is not None and getattr(bw, "btsp_on", False):
             bw.btsp_probe = [0.0, 0.0, 0.0]
-        life.reply(o.get("pair1", "кошка+мяукает"))
-        life.reply(o.get("pair2", "собака+лает"))
+        for pair in (o.get("pair1", "кошка+мяукает"), o.get("pair2", "собака+лает")):
+            if " " in pair and o.get("gap"):
+                # По очереди с паузой gap мс между словами (опыт «A, пауза, B»).
+                a_, b_ = pair.split(" ", 1)
+                life.reply(a_)
+                for _ in range(int(float(o["gap"]) / 100)):
+                    life.live(100.0)
+                life.reply(b_)
+            else:
+                life.reply(pair)
         probe = (f" | BTSP совпадение: от образов {bw.btsp_probe[0]:.3f}, от фона {bw.btsp_probe[1]:.3f}, "
                  f"след макс. {bw.btsp_probe[2]:.1f} Гц") if bw is not None and getattr(bw, "btsp_probe", None) is not None else ""
         print(f"учёба {k + 1}: {wsum()}{probe} [{time.time() - t0:.0f} с]", flush=True)
@@ -306,7 +314,18 @@ def main(o: dict) -> None:
         life.live(100.0)                                 # окнами 100 мс, как живой режим: фон прибора по окнам
     z = b.circuits["ca3" if ca3 else "pair_memory"]
     print(f"--- после учёбы (потеряно спайки/LTP {int(z.dropped)}/{int(z.stdp_dropped)}) [{time.time() - t0:.0f} с]", flush=True)
-    for q in ("кошка", "собака", "рыба", "кошка", "собака"):
+    # Абляции экзамена (ablate=ca3_out,hippo_bg,copy,order): какая способность пропадает без части.
+    abl = set(filter(None, o.get("ablate", "").split(",")))
+    if "ca3_out" in abl:
+        cc.words.out_w.zero_()                       # память → кора: выход CA3 в L2/3 плиток
+    if "hippo_bg" in abl and "bg_pfc" in b.circuits:
+        b.circuits["bg_pfc"].rate_kh.zero_()         # гиппокамп → стриатум (вход D1 канала)
+    if "copy" in abl:
+        cfg.efference_copy = mind.cfg.efference_copy = False
+    if abl:
+        print(f"абляции: {', '.join(sorted(abl))}", flush=True)
+    questions = tuple(o["ask"].split(",")) if o.get("ask") else ("кошка", "собака", "рыба", "кошка", "собака")
+    for q in (tuple(reversed(questions)) if "order" in abl else questions):
         tell(q)
     if o.get("kick") and ca3:
         # Порог зажигания выученного ансамбля: толчок k клеток образа «кошка» током авторов на один шаг (как

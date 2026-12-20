@@ -276,6 +276,12 @@ const FLAG_STATUS: Record<FlagInfo["status"], string> = {
   not_data: "не по данным",
 };
 
+const FLAG_STAGE: Record<string, string> = {
+  bench: "работает на стенде",
+  brain: "работает в мозге",
+  exam: "прошёл экзамен",
+};
+
 function FlagRow({ flag, checked, disabled, onChange }: {
   flag: FlagInfo; checked: boolean; disabled?: boolean; onChange?: (on: boolean) => void;
 }) {
@@ -285,8 +291,11 @@ function FlagRow({ flag, checked, disabled, onChange }: {
       <span>
         {flag.title} <span className={`flag-status ${flag.status}`}>{FLAG_STATUS[flag.status]}</span>
         {flag.replace && <span className="flag-status not_data" title="временная замена настоящего блока мозга">упрощение</span>}
+        {flag.stage && <span className={`flag-status ${flag.stage === "exam" ? "debugged" : flag.stage === "brain" ? "partial" : "not_debugged"}`}
+          title="стенд → в мозге → экзамен-чат">{FLAG_STAGE[flag.stage]}</span>}
         <small className="muted">{flag.note}</small>
         {flag.replace && <small className="muted">Заменить на: {flag.replace}</small>}
+        {flag.removeTest && <small className="muted">Снимет упрощение: {flag.removeTest}</small>}
       </span>
     </label>
   );

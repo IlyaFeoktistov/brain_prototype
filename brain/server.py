@@ -158,10 +158,10 @@ class Murmur:
         """Окно жизни: (слово, выбор — топ-4 [слово, доля его клеток], z) или None."""
 
         self.above = []
-        if not self.pick:
-            return None
         if self.tiles is not None:
             return self._read_speech(rates, ms)
+        if not self.pick:
+            return None
         thr = self.Z_SAID
         fired = (rates[self.cells] * ms / 1000.0 >= 1.0).float()
         a = min(1.0, ms / self.BASE_MS)
@@ -196,7 +196,12 @@ class Murmur:
     def _read_speech(self, rates: torch.Tensor, ms: float):
         """Рот: слова, которые он сейчас произносит (громкость > 0); команда обновляется в WordsLife._observe."""
 
-        hz = {w: float(self.mouth.hz[w]) for w in self.pick}
+        # Весь словарь мозга (у слова своя плитка рта): после загрузки сохранённого мозга выученный партнёр печатается
+        # и без того, чтобы его сначала произнесли в чате.
+        known = [w for w, x in enumerate(self.vocab) if not x.startswith("_") and w < len(self.tiles)]
+        hz = {w: float(self.mouth.hz[w]) for w in known}
+        if not hz:
+            return None
         self.last_z = hz
         loud = self.mouth.loudness()
         self.above = [self.name(w) for w in sorted(hz, key=hz.get, reverse=True) if float(loud[w]) > 0.0]

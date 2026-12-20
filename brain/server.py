@@ -306,6 +306,53 @@ class WordsLife:
         self._observe(self.OFF_MS - self.READ_MS)
         return rest, r / self.READ_MS
 
+    BOUNDARY_MS = 3000.0     # граница между предложениями при чтении: провал ACh — стойкая стрельба EC III гаснет
+
+    def read(self, text: str) -> str:
+        """Чтение: предложения по очереди, слова предложения звучат одно за другим (как реплика), память учится
+        (b.plasticity); между предложениями — граница события (у EC III — провал ACh 3 с, cfg.ec3_hold), иначе тишина
+        той же длины. Знаки препинания отбрасываются, слова сверх мест порта — пропускаются (в отчёте)."""
+
+        import re
+
+        if self.port is None:
+            return "у этого мозга нет порта слов (орган «слова») — читать нечем"
+        b = self.brain
+        z = b.circuits.get("ca3")
+        words_z = getattr(z, "words", None)
+        hold = words_z is not None and getattr(words_z, "ec3_hold", False)
+        lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        heard, skipped, n_sent = 0, set(), 0
+        b.plasticity = True
+        try:
+            for ln in lines:
+                for sent in re.split(r"[.!?…]+", ln):
+                    toks = re.findall(r"[а-яёa-z]+", sent.lower())
+                    if not toks:
+                        continue
+                    for tok in toks:
+                        if self.halt:
+                            return f"чтение прервано: {n_sent} предложений, {heard} слов"
+                        try:
+                            w = self._word(tok)
+                        except ValueError:
+                            skipped.add(tok)
+                            continue
+                        self._hear(w)
+                        heard += 1
+                    n_sent += 1
+                    if hold:
+                        words_z.ach_gate.fill_(0.0)
+                    self._observe(self.BOUNDARY_MS)
+                    if hold:
+                        words_z.ach_gate.fill_(1.0)
+        finally:
+            b.plasticity = False
+        out = f"прочитано {n_sent} предложений, {heard} слов; словарь порта {len(self.vocab)}/{self.port.cfg.words_count}"
+        if skipped:
+            out += f"; мест в порту нет — пропущено {len(skipped)}: {' '.join(sorted(skipped)[:20])}"
+        return out
+
     def reply(self, text: str) -> str:
         if self.port is None:
             return "у этого мозга нет порта слов (орган «слова») — слово подать некуда"
@@ -748,6 +795,23 @@ class BrainHost:
 
     def lesson(self, kind: str, n: int, text: str, first: int, last: int) -> str:
         self.need()
+        if isinstance(self.session, WordsLife):
+            # Мозг со словами: чтение текста или курса data/learning/course (шаги «word»: слова, фразы, факты).
+            s = self.session
+            s.halt = False
+            if kind == "read":
+                return "\n".join(s.read(text) for _ in range(max(1, n)))
+            if kind == "course":
+                files = sorted(Path("data/learning/course").glob("*.txt"))
+                parts = []
+                for f in files:
+                    num = int(f.name[:2])
+                    body = f.read_text(encoding="utf-8")
+                    if first <= num <= last and "# шаг: word" in body:
+                        for _ in range(max(1, n)):
+                            parts.append(f"{f.stem}: {s.read(body)}")
+                return "\n".join(parts) or "в выбранных уроках нет шагов со словами"
+            raise ValueError(f"урок «{kind}» — у мозга с глазом; у мозга со словами — «Прочитать текст» и «Курс»")
         if self.teacher is None:
             raise ValueError("уроки — у мозга с глазом и рукой")
         t, s = self.teacher, self.session

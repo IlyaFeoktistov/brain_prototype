@@ -68,43 +68,46 @@ class EC3Cells:
         a2 = BETA_CAN * (self.cai / CAC_CAN) ** 2
         self.mc = a2 / (a2 + BETA_CAN)                            # ican: m = m_inf
         self.above = torch.zeros(n, dtype=torch.bool, device=device)
+        # Доля CAN-тока под ацетилхолином (мускариновый M1 открывает CAN; атропин снимает стойкую стрельбу,
+        # Egorov et al. 2002, https://doi.org/10.1038/nature01171). Эталон авторов — 1 (карбахол в срезе).
+        self.ach = torch.ones(n, device=device, dtype=dtype)
 
     def step(self, i_na: torch.Tensor) -> torch.Tensor:
-        v = self.v
+        v = self.v.clone()
         # hh2 (states(): точная экспонента при постоянном V)
         v2 = v - VTRAUB
         a, b = 0.32 * _vtrap(13 - v2, 4), 0.28 * _vtrap(v2 - 40, 5)
         tau, inf = 1 / (a + b) / TADJ_HH, a / (a + b)
-        self.m = self.m + (1 - _exp(-DT / tau)) * (inf - self.m)
+        self.m.copy_(self.m + (1 - _exp(-DT / tau)) * (inf - self.m))
         a, b = 0.128 * _exp((17 - v2) / 18), 4 / (1 + _exp((40 - v2) / 5))
         tau, inf = 1 / (a + b) / TADJ_HH, a / (a + b)
-        self.h = self.h + (1 - _exp(-DT / tau)) * (inf - self.h)
+        self.h.copy_(self.h + (1 - _exp(-DT / tau)) * (inf - self.h))
         a, b = 0.032 * _vtrap(15 - v2, 5), 0.5 * _exp((10 - v2) / 40)
         tau, inf = 1 / (a + b) / TADJ_HH, a / (a + b)
-        self.n_ = self.n_ + (1 - _exp(-DT / tau)) * (inf - self.n_)
+        self.n_.copy_(self.n_ + (1 - _exp(-DT / tau)) * (inf - self.n_))
         # im (cnexp)
         x = (v + 35)
         inf = 1 / (1 + torch.exp(-x / 10))
         tau = (TAUMAX_M / TADJ_M) / (3.3 * torch.exp(x / 20) + torch.exp(-x / 20))
-        self.mm = inf + (self.mm - inf) * torch.exp(-DT / tau)
+        self.mm.copy_(inf + (self.mm - inf) * torch.exp(-DT / tau))
         # ical (cnexp: α(1-m) - βm → равновесие α/(α+β), τ 1/(α+β))
         am = 0.055 * _vtrap(-27 - v, 3.8)
         bm = 0.94 * torch.exp((-75 - v) / 17)
         ah = 0.000457 * torch.exp((-13 - v) / 50)
         bh = 0.0065 / (torch.exp((-15 - v) / 28) + 1)
-        self.ml = am / (am + bm) + (self.ml - am / (am + bm)) * torch.exp(-DT * (am + bm))
-        self.hl = ah / (ah + bh) + (self.hl - ah / (ah + bh)) * torch.exp(-DT * (ah + bh))
+        self.ml.copy_(am / (am + bm) + (self.ml - am / (am + bm)) * torch.exp(-DT * (am + bm)))
+        self.hl.copy_(ah / (ah + bh) + (self.hl - ah / (ah + bh)) * torch.exp(-DT * (ah + bh)))
         # ican (cnexp, по cai прошлого шага)
         a2 = BETA_CAN * (self.cai / CAC_CAN) ** 2
         tau = (1 / (a2 + BETA_CAN) / TADJ_CAN).clamp(min=TAUMIN_CAN)
         inf = a2 / (a2 + BETA_CAN)
-        self.mc = inf + (self.mc - inf) * torch.exp(-DT / tau)
+        self.mc.copy_(inf + (self.mc - inf) * torch.exp(-DT / tau))
         # Проводимости (См/см²) и неявный Эйлер мембраны.
         carev = CAREV
         g_na = G_NA * self.m ** 3 * self.h
         g_k = G_K * self.n_ ** 4 + G_M * self.mm
         g_ca = G_CAL * self.ml ** 2 * self.hl
-        g_can = G_CAN * self.mc ** 2
+        g_can = G_CAN * self.ach * self.mc ** 2
         i_ext = i_na * 1e-6 / AREA_CM2                            # нА → мА/см²
         g_tot = G_PAS + g_na + g_k + g_ca + g_can
         e_sum = G_PAS * E_PAS + g_na * E_NA + g_k * E_K + g_ca * carev + g_can * E_CAN
@@ -113,9 +116,9 @@ class EC3Cells:
         # cad (derivimplicit): вход только внутрь; ica — ток из BREAKPOINT до шага V (nrn_cur → nrn_state)
         ica = g_ca * (v - carev)
         drive = (-1e4 * ica / (2 * FARADAY * DEPTH_UM)).clamp(min=0)
-        self.cai = (self.cai + DT * (drive + CAINF / TAUR_CA)) / (1 + DT / TAUR_CA)
-        self.v = v_new
+        self.cai.copy_((self.cai + DT * (drive + CAINF / TAUR_CA)) / (1 + DT / TAUR_CA))
+        self.v.copy_(v_new)
         up = v_new >= SPIKE_MV
         spk = up & ~self.above
-        self.above = up
+        self.above.copy_(up)
         return spk

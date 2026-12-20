@@ -43,6 +43,7 @@ def main(o: dict) -> None:
     cfg.pair_ca3_trace_ms = float(o.get("hold", cfg.pair_ca3_trace_ms))   # τ удержания слова в CA3, мс
     if o.get("compile") == "0":
         cfg.compile_step = False                             # шаг без torch.compile (сверка: не артефакт ли сборки)
+    cfg.ec3_hold = o.get("ec3") == "1"                    # удержание слова EC III (стойкая активность), с mem=ecker
     cfg.pair_ca3_pattern = int(o.get("pattern", 0))         # клеток в образе слова CA3 (0 — доля авторов)
     cfg.ca3_btsp = o.get("btsp") == "1"                    # BTSP в CA3: связывание слов по очереди (окно секунд)
     cfg.btsp_rate = float(o.get("btsp_rate", cfg.btsp_rate))
@@ -284,8 +285,11 @@ def main(o: dict) -> None:
                 f"кошка→собака {m(k_, so):.1f}, фон E→E {float(W.sum() / zm.mask[:NE, :NE].sum()):.2f}")
     zm_ids = [w for w in range(len(life.vocab)) if not life.vocab[w].startswith("_")]
     print(f"до учёбы: {wsum()}", flush=True)
-    b.plasticity = True
     bw = getattr(cc, "words", None) if ca3 else None
+    if bw is not None and getattr(bw, "ec3_hold", False) and not loaded:
+        for _ in range(100):
+            life.live(100.0)     # 10 с тишины: кальций EC III после вопросов спадает, иначе клетка загорается с ACh учёбы
+    b.plasticity = True
     for k in range(0 if loaded else int(o.get("reps", 6))):
         if bw is not None and getattr(bw, "btsp_on", False):
             bw.btsp_probe = [0.0, 0.0, 0.0]
@@ -299,6 +303,19 @@ def main(o: dict) -> None:
                 life.reply(b_)
             else:
                 life.reply(pair)
+            if bw is not None and getattr(bw, "ec3_hold", False):
+                # Граница события: ACh спадает на 3 с — стойкая стрельба EC III гаснет, пары не цепляются друг к другу.
+                print(f"  EC III после «{pair}», Гц: " + " | ".join(
+                    f"{life.vocab[w]} {float(bw.ec3_rate[w]) * 1e3:.1f}" for w in zm_ids), flush=True)
+                bw.ach_gate.fill_(0.0)
+                for i_ in range(30):
+                    life.live(100.0)
+                    if i_ % 10 == 9:
+                        print(f"    граница {i_ / 10 + 0.1:.0f} с: EC III " + " | ".join(
+                            f"{life.vocab[w]} {float(bw.ec3_rate[w]) * 1e3:.1f}" for w in zm_ids)
+                            + " ; плитка L4 " + " | ".join(
+                            f"{life.vocab[w]} {float(bw.tile_rate[w]) * 1e3:.1f}" for w in zm_ids), flush=True)
+                bw.ach_gate.fill_(1.0)
         probe = (f" | BTSP совпадение: от образов {bw.btsp_probe[0]:.3f}, от фона {bw.btsp_probe[1]:.3f}, "
                  f"след макс. {bw.btsp_probe[2]:.1f} Гц") if bw is not None and getattr(bw, "btsp_probe", None) is not None else ""
         print(f"учёба {k + 1}: {wsum()}{probe} [{time.time() - t0:.0f} с]", flush=True)

@@ -21,6 +21,7 @@ import torch
 
 from brain.ecker_ca3 import (BC, DELAY, DT, N_BC, N_PC, P_BC, P_PC, PC, RATE_MF, W_BC_E, W_BC_I, W_PC_I, W_PC_MF,
                              Pop, Syn)
+from brain.ec3_persistent import DT as EC3_DT, EC3Cells
 from brain.lkd_memory import HOLD_RATE, K_OUT, PSP_OUT, TAU_IN, TAU_TRACE, TRACE_ON
 
 # Правило авторов (scripts/stdp.py, sym) с их множителем 0.62: нС.
@@ -53,13 +54,24 @@ MF_WORD_HZ = 150.0
 # — ниже порога; вспоминание по подсказке держится на мшистых звучащего слова. Без него в ответ вклинивался повтор
 # чужой пары («собака» → «лает собака мяукает кошка», runs/ecker_abl_hip_s1.log).
 ENGAGE_SUPPRESSION = 0.1
+# Удержание слова клетками стойкой активности EC III (brain/ec3_persistent.py, Jochems & Yoshida 2015; cfg.ec3_hold):
+# вход клетки — ток, пропорциональный частоте плитки слова (слово ~30 Гц → 0.3 нА: эталон держит после 0.3 нА × 200 мс,
+# не держит после 0.15; шум покоя 1–3 Гц — 0.01–0.03 нА); 20 клеток на слово. Удерживаемое слово подаёт своей группе
+# PC добавочные волокна MF_HOLD_HZ × (частота EC III / 5.2 Гц) [подобрано: группа ~8.5 Гц, слабее звучащего 19; при 35
+# кошка→мяукает через 5 с за повтор 0.55 против 2.2 разом, runs/ec3_diag2_s1.log].
+EC3_PER_WORD = 20
+EC3_IN_NA = 0.3
+EC3_HOLD_HZ = 5.2
+TAU_EC3 = 200.0                  # мс, сглаживание частоты группы EC III (20 клеток × 5 Гц — ~20 спайков за окно)
+MF_HOLD_HZ = 60.0
 MAX_FIRED = 256                  # выстреливших PC за подшаг 0.1 мс (больше — потеря, счёт dropped)
 
 
 class Words:
     """Слова зоны: группы PC, вход по плиткам L4 (удержание как у памяти пар), выход в L2/3 плиток."""
 
-    def __init__(self, n_words: int, word_l4, word_l23, decay_m: torch.Tensor, seed: int, dev, trace_ms: float):
+    def __init__(self, n_words: int, word_l4, word_l23, decay_m: torch.Tensor, seed: int, dev, trace_ms: float,
+                 ec3_hold: bool = False):
         g = torch.Generator().manual_seed(seed * 7907 + 64)
         if n_words * GROUP > N_PC:
             raise ValueError(f"CA3 Ecker: {n_words} слов × {GROUP} > {N_PC} PC")
@@ -78,6 +90,17 @@ class Words:
         self.on_pad = torch.zeros(n_words + 1, device=dev)
         self.trace_ms = trace_ms
         self.kick = torch.zeros(N_PC, device=dev)          # электрод опыта: клетки с 1 — один пачечный вход MF
+        self.ec3_hold = ec3_hold
+        self.hold_pad = torch.zeros(n_words + 1, device=dev)   # удержание слова EC III (доля от 5.2 Гц)
+        self.hold_cell = torch.zeros(N_PC, device=dev)
+        self.sound_pad = torch.zeros(n_words + 1, device=dev)  # слово звучит сейчас (без удержания)
+        if ec3_hold:
+            self.ec3 = EC3Cells(n_words * EC3_PER_WORD, dev, dtype=torch.float32)
+            self.ec3_word = torch.arange(n_words, device=dev).repeat_interleave(EC3_PER_WORD)
+            self.ec3_rate = torch.zeros(n_words, device=dev)    # кГц на клетку группы, сглажено TAU_EC3
+            # ACh для CAN: 1 — запоминание (зона учится), 0 — покой/вопросы; ach_gate — граница события (опыт ставит 0
+            # на ≥ 3 с: стойкая стрельба гаснет, проверено на клетке: 3 с — 0 Гц, ≤ 1 с — держит).
+            self.ach_gate = torch.ones((), device=dev)
         src, dst = [], []
         for w in range(n_words):
             tgt = word_l23[w].cpu()
@@ -99,8 +122,24 @@ class Words:
         self.tile_rate += (now - self.tile_rate) * (dt / TAU_IN)
         strong = self.tile_rate * (self.tile_rate > TRACE_ON).float()
         self.trace.copy_(torch.maximum(strong, self.trace * math.exp(-dt / self.trace_ms)))
-        self.on_pad[:-1] = ((strong > 0) | (self.trace > TRACE_ON)).float()
-        return self.on_pad.index_select(0, self.word_of)
+        if not self.ec3_hold:
+            self.on_pad[:-1] = ((strong > 0) | (self.trace > TRACE_ON)).float()
+            return self.on_pad.index_select(0, self.word_of)
+        # EC III: звучащее — по своей частоте, удерживаемое — по стойкой стрельбе клеток слова.
+        # Только сильный вход (слово выше TRACE_ON): после границы клетка ~6 с «заряжена» (CAN закрывается медленно) и
+        # поджигается от 0.05 нА — фон плитки и отголоски повтора (1–10 Гц) поджигали «кошку» во время «собаки»
+        # (runs/ec3_diag_s1.log; клетка: граница 3 с + 0.05 нА 1 с → 5.2 Гц, 6 с → 0).
+        i_na = EC3_IN_NA * strong.index_select(0, self.ec3_word) / HOLD_RATE
+        spk = torch.zeros_like(i_na)
+        for _ in range(round(dt / EC3_DT)):
+            spk += self.ec3.step(i_na).float()
+        now = torch.zeros_like(self.ec3_rate).index_add_(0, self.ec3_word, spk) / EC3_PER_WORD / dt
+        self.ec3_rate += (now - self.ec3_rate) * (dt / TAU_EC3)
+        self.hold_pad[:-1] = self.ec3_rate / (EC3_HOLD_HZ * 1e-3)
+        self.hold_cell.copy_(self.hold_pad.index_select(0, self.word_of))
+        self.on_pad[:-1] = ((strong > 0) | (self.hold_pad[:-1] > 0.5)).float()
+        self.sound_pad[:-1] = (strong > 0).float()
+        return self.sound_pad.index_select(0, self.word_of)
 
     def output(self, fired_pc: torch.Tensor) -> None:
         self.drive_buf.zero_()
@@ -109,7 +148,8 @@ class Words:
 
 class EckerZone:
     def __init__(self, area, dt: float, device: torch.device, generator: torch.Generator, word_l4, word_l23,
-                 decay_m: torch.Tensor, seed: int, trace_ms: float = TAU_TRACE, ach_suppression: float = 0.0):
+                 decay_m: torch.Tensor, seed: int, trace_ms: float = TAU_TRACE, ach_suppression: float = 0.0,
+                 ec3_hold: bool = False):
         if area.E.size != N_PC or area.I.size != N_BC or area.I.start != area.E.stop:
             raise ValueError(f"CA3 Ecker: нужно {N_PC} PC и {N_BC} BC подряд, в зоне {area.E.size} и {area.I.size}")
         self.area, self.device, self.dt = area, device, dt
@@ -157,7 +197,7 @@ class EckerZone:
         self.engage_scale = torch.ones((), device=device)       # 1 − ENGAGE_SUPPRESSION, пока слово звучит/держится
         self.dropped = torch.zeros((), dtype=torch.long, device=dev)
         self.stdp_dropped = torch.zeros((), dtype=torch.long, device=dev)
-        self.words = Words(len(word_l4), word_l4, word_l23, decay_m, seed, dev, trace_ms) if word_l4 else None
+        self.words = Words(len(word_l4), word_l4, word_l23, decay_m, seed, dev, trace_ms, ec3_hold) if word_l4 else None
         self.fired = torch.zeros(self.n, dtype=torch.bool, device=dev)
         self.v = torch.cat([self.pc.v, self.bc.v])
         self.pc_rate_ms = torch.zeros((), device=dev)          # для отчёта: спайков PC за прошлый шаг мозга
@@ -250,9 +290,13 @@ class EckerZone:
         learn = self.learning
         base = RATE_MF * DT * 1e-3
         if self.words is not None:
+            if self.words.ec3_hold:
+                self.words.ec3.ach.copy_(self.words.ach_gate * float(learn))
             on = self.words.active(brain_spikes, self.dt)
             self.engage_scale.copy_(1.0 - ENGAGE_SUPPRESSION * self.words.on_pad[:-1].max())
             mf_p = base + on * (MF_WORD_HZ * DT * 1e-3)
+            if self.words.ec3_hold:
+                mf_p = mf_p + self.words.hold_cell * (MF_HOLD_HZ * DT * 1e-3)
             mf_p = torch.maximum(mf_p, self.words.kick)      # электрод: вход MF на первом подшаге
         else:
             mf_p = torch.full((N_PC,), base, device=self.device)
@@ -296,6 +340,10 @@ class EckerZone:
             t.update({f"{name}_g": s.g, f"{name}_x": s.x})
         if self.words is not None:
             t.update({"tile_rate": self.words.tile_rate, "trace": self.words.trace})
+            if self.words.ec3_hold:
+                e = self.words.ec3
+                t.update({f"ec3_{k}": getattr(e, k) for k in ("v", "m", "h", "n_", "cai", "mm", "ml", "hl", "mc", "above")})
+                t.update({"ec3_rate": self.words.ec3_rate, "ach_gate": self.words.ach_gate})
         return t
 
     def state_dict(self) -> dict:

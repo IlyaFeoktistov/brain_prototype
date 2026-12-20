@@ -141,11 +141,11 @@ function Lessons({ actions }: { actions: MenuActions }) {
       <div className="buttons">
         <label className="inline">курс с <input type="number" min={1} max={7} value={first} onChange={(e) => setFirst(Number(e.target.value))} /></label>
         <label className="inline">по <input type="number" min={1} max={7} value={last} onChange={(e) => setLast(Number(e.target.value))} /></label>
-        <button type="button" onClick={() => run("course", { first, last })} title="data/learning/course: азбука → слоги → слова → фразы → факты → вопросы; повторов — кругов">Курс</button>
+        <button type="button" onClick={() => run("course", { first, last })} title="data/learning/course: азбука → слоги → слова → фразы → факты → вопросы; повторов — кругов. Мозг со словами читает уроки со словами (04 фразы, 05 предложения, 06 факты), между предложениями — граница события">Курс</button>
       </div>
-      <textarea rows={3} value={text} placeholder="текст: учитель покажет его по словам с указкой" onChange={(e) => setText(e.target.value)} />
+      <textarea rows={3} value={text} placeholder="текст: мозг прочитает его по словам и запомнит (в порту 32 слова)" onChange={(e) => setText(e.target.value)} />
       <div className="buttons">
-        <button type="button" disabled={!text.trim()} onClick={() => run("read", { text })} title="учитель показывает текст по словам, указка ведёт взгляд под каждой буквой">Прочитать текст</button>
+        <button type="button" disabled={!text.trim()} onClick={() => run("read", { text })} title="мозг с глазом: учитель показывает текст по словам с указкой; мозг со словами: слышит текст слово за словом и запоминает, между предложениями — граница события">Прочитать текст</button>
         <label className="file">
           из файла
           <input type="file" accept=".txt,.md" onChange={(e) => e.target.files?.[0]?.text().then(setText)} />

@@ -25,9 +25,11 @@ def main(o: dict) -> None:
     t0 = time.time()
     cfg = BrainConfig()
     cfg.organs, cfg.seed, cfg.circuit_fp32 = ("words",), int(o.get("seed", 1)), True
-    ca3 = o.get("mem") == "ca3"                              # память пар на CA3 Kopsick (brain/word_ca3.py)
+    ecker = o.get("mem") == "ecker"                          # CA3 Ecker 2022 со спонтанным повтором (brain/ecker_zone.py)
+    ca3 = o.get("mem") in ("ca3", "ecker")                  # память пар на CA3 Kopsick (brain/word_ca3.py) или Ecker
     bg = o.get("bg") == "1"                                # каналы BG — слова (шаг 4, cfg.bg_words)
-    flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3, "bg_words": bg,
+    flags.configure(cfg, {"small_columns": True, "pair_memory": not ca3, "pair_ca3": ca3 and not ecker,
+                          "ca3_ecker": ecker, "bg_words": bg,
                           "bg_hippo": bg and o.get("hippo") == "1",
                           "bg_gpe_snr_diffuse": bg and o.get("diffuse", "1") == "1",
                           "speech_out": bg and o.get("speech") == "1",
@@ -39,6 +41,8 @@ def main(o: dict) -> None:
     cfg.efference_copy = o.get("copy") == "1"              # эфферентная копия: вход своего слова глушится, пока рот его говорит
     cfg.efference_gain = float(o.get("copy_gain", cfg.efference_gain))
     cfg.pair_ca3_trace_ms = float(o.get("hold", cfg.pair_ca3_trace_ms))   # τ удержания слова в CA3, мс
+    if o.get("compile") == "0":
+        cfg.compile_step = False                             # шаг без torch.compile (сверка: не артефакт ли сборки)
     cfg.pair_ca3_pattern = int(o.get("pattern", 0))         # клеток в образе слова CA3 (0 — доля авторов)
     cfg.ca3_btsp = o.get("btsp") == "1"                    # BTSP в CA3: связывание слов по очереди (окно секунд)
     cfg.btsp_rate = float(o.get("btsp_rate", cfg.btsp_rate))
@@ -237,6 +241,24 @@ def main(o: dict) -> None:
     tell("собака")
     def wsum():
         # Средний вес E → E (пВ·…, как у авторов): внутри ансамбля, к партнёру, к чужому слову; потолок JEEMAX 21.4.
+        if ecker:
+            # Таблица исходящих зоны: вес PC → PC по парам групп слов, нС; потолок авторов ×0.62.
+            from brain.ecker_zone import WMAX
+            from brain.ecker_ca3 import N_PC
+            pre = torch.arange(cc.out_post.shape[0], device=cc.w.device)[:, None].expand_as(cc.out_post).reshape(-1)
+            post = cc.out_post.reshape(-1)
+            ok = post < N_PC
+            pre, post, w = pre[ok], post[ok], cc.w[ok]
+            word = torch.cat([cc.words.word_of, torch.full((1,), -1, device=w.device)])
+            def m(a, c):
+                sel = (word[pre] == a) & (word[post] == c)
+                return float(w[sel].mean()) if bool(sel.any()) else float("nan")
+            tot = torch.zeros(N_PC + 1, device=w.device).index_add_(0, post, w)
+            ids = {life.vocab[x]: x for x in zm_ids}
+            k_, mj, so = ids["кошка"], ids["мяукает"], ids["собака"]
+            return (f"веса кошка→кошка {m(k_, k_):.2f}, кошка→мяукает {m(k_, mj):.2f}, мяукает→кошка {m(mj, k_):.2f}, "
+                    f"кошка→собака {m(k_, so):.2f}, все {float(w.mean()):.3f} нС, вход клетки кошки "
+                    f"{float(tot[cc.words.members[k_]].mean()):.0f} нС, потолок {WMAX:.1f}")
         if ca3:
             syn = cc.is_pp.nonzero(as_tuple=True)[0]
             pre = cc.stp_pre[cc.syn_s[syn]]
@@ -270,7 +292,7 @@ def main(o: dict) -> None:
         life.reply(o.get("pair1", "кошка+мяукает"))
         life.reply(o.get("pair2", "собака+лает"))
         probe = (f" | BTSP совпадение: от образов {bw.btsp_probe[0]:.3f}, от фона {bw.btsp_probe[1]:.3f}, "
-                 f"след макс. {bw.btsp_probe[2]:.1f} Гц") if bw is not None and bw.btsp_probe is not None else ""
+                 f"след макс. {bw.btsp_probe[2]:.1f} Гц") if bw is not None and getattr(bw, "btsp_probe", None) is not None else ""
         print(f"учёба {k + 1}: {wsum()}{probe} [{time.time() - t0:.0f} с]", flush=True)
         if str(k + 1) in o.get("probe", "").split(","):
             b.plasticity = False

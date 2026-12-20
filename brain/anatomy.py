@@ -160,6 +160,8 @@ NUCLEI = {
 # Сети CA3 и зубчатой (brain/circuit.py) — файлы в data/.
 CA3_CIRCUIT = "hippocampus/ca3_kopsick.json"
 DG_CIRCUIT = "hippocampus/dg_chavlis.json"
+# CA3 Ecker et al. 2022 — спонтанный повтор выученного (brain/ecker_zone.py; cfg.ca3_ecker): 8000 PC, 150 BC.
+CA3_ECKER_CIRCUIT = "hippocampus/ca3_ecker.json"
 # Периринальная кора Samarth 2017 (brain/prc_samarth.py; cfg.prc_zone).
 PRC_CIRCUIT = "cortex/prc_samarth.json"
 # Память пар — упрощение (brain/lkd_memory.py; cfg.pair_memory).
@@ -253,8 +255,11 @@ def areas(cfg) -> list[AreaSpec]:
         # Коллатерали PC → PC — внутри сети, STDP авторов (setESTDP, симметричное,
         # вес раз в 1000 мс; учится при пластичности мозга) [долг: окно у
         # человека — Testa-Silva et al. 2010, https://doi.org/10.3389/fnsyn.2010.00012].
-        AreaSpec("ca3", "CA3 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca3"], circuit=CA3_CIRCUIT,
-                 local_inhibitory=_circuit_inhibitory(CA3_CIRCUIT)),
+        # cfg.ca3_ecker: CA3 Ecker et al. 2022 (8000 PC, 150 BC; острые волны и повтор выученного) вместо Kopsick.
+        (AreaSpec("ca3", "CA3 гиппокампа (Ecker 2022)", cells=8000, circuit=CA3_ECKER_CIRCUIT,
+                  local_inhibitory=_circuit_inhibitory(CA3_ECKER_CIRCUIT)) if getattr(cfg, "ca3_ecker", False) else
+         AreaSpec("ca3", "CA3 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca3"], circuit=CA3_CIRCUIT,
+                  local_inhibitory=_circuit_inhibitory(CA3_CIRCUIT))),
         _nucleus("ca1", "CA1 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca1"]),
         # ---- зрение и рука (колонки) ----
         # V1 — простые клетки L4 (вход сетчатки) и сложные L2/3 (Hubel &

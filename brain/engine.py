@@ -3165,6 +3165,16 @@ class SpikingBrain:
                 cortex = cortex[pick.cpu()].to(self.device)
                 c = PRCZone(net, area, self.cfg.dt_ms, self.device, self.generator, cortex,
                             fp32=self.cfg.circuit_fp32, compile_=self.cfg.compile_step, axons=self.cfg.prc_axons)
+            elif net.get("model") == "ecker":
+                # CA3 Ecker 2022 (brain/ecker_zone.py): слова — группы PC от плиток L4, выход — L2/3 плиток.
+                from brain.ecker_zone import EckerZone
+                from brain.lkd_memory import word_tiles
+
+                words = any(x.name == "words" and x.area in self.areas for x in self.cfg.sensors())
+                c = EckerZone(area, self.cfg.dt_ms, self.device, self.generator,
+                              word_tiles(self, "L4") if words else [], word_tiles(self, "L23") if words else [],
+                              self.decay_m, self.cfg.seed, getattr(self.cfg, "pair_ca3_trace_ms", 2000.0),
+                              ach_suppression=float(self.cfg.ach_suppression))
             elif net.get("model") == "lkd2014":
                 # Память пар — упрощение (brain/lkd_memory.py, ISSUES 61): вход — клетки L4 плиток слов, выход — L2/3.
                 from brain.lkd_memory import LKDZone, word_tiles

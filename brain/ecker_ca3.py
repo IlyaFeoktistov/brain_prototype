@@ -72,13 +72,13 @@ class Pop:
         w_inf = p["a"] * (v - p["v_rest"])
         w_new = w_inf + (w - w_inf) * math.exp(-DT / p["tau_w"])
         free = self.ref <= 0.0
-        self.v = torch.where(free, v_new, v)                     # «unless refractory»: v стоит
-        self.w = w_new
-        self.ref = (self.ref - DT).clamp(min=0.0)
-        spk = free & (self.v > self.th)
-        self.v = torch.where(spk, torch.full_like(self.v, p["v_reset"]), self.v)
-        self.w = self.w + spk.float() * p["b"]
-        self.ref = torch.where(spk, torch.full_like(self.ref, p["t_ref"]), self.ref)
+        # На месте (copy_): шаг повторяется CUDA-графом мозга, переприсваивание атрибута читало бы состояние захвата.
+        v = torch.where(free, v_new, v)                          # «unless refractory»: v стоит
+        ref = (self.ref - DT).clamp(min=0.0)
+        spk = free & (v > self.th)
+        self.v.copy_(torch.where(spk, torch.full_like(v, p["v_reset"]), v))
+        self.w.copy_(w_new + spk.float() * p["b"])
+        self.ref.copy_(torch.where(spk, torch.full_like(ref, p["t_ref"]), ref))
         return spk
 
 
@@ -94,12 +94,12 @@ class Syn:
 
     def step(self) -> None:
         # Точное решение линейной пары на шаге при x из начала шага (экспоненциальный Эйлер Brian2 по переменным).
-        x0 = self.x
-        self.g = x0 + (self.g - x0) * self.kr
-        self.x = x0 * self.kd
+        x0 = self.x.clone()
+        self.g.copy_(x0 + (self.g - x0) * self.kr)
+        self.x.mul_(self.kd)
 
     def add(self, val: torch.Tensor) -> None:
-        self.x = self.x + self.norm * val
+        self.x.add_(self.norm * val)
 
 
 class Delay:

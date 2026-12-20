@@ -1,0 +1,8 @@
+{
+  "model": "ecker",
+  "paper": "Ecker et al. 2022, eLife 11:e71850, https://doi.org/10.7554/eLife.71850",
+  "source": "github.com/KaliLab/ca3net, scripts/spw_network.py (sym)",
+  "note": "CA3 со спонтанным повтором (cfg.ca3_ecker) — brain/ecker_zone.py, docs/transfer/ECKER_CA3_TRANSFER.md",
+  "principal": "PC",
+  "groups": {"PC": {"cells": 8000}, "BC": {"cells": 150}}
+}

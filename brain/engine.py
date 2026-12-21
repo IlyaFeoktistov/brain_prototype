@@ -3965,6 +3965,10 @@ class SpikingBrain:
         self.counts.add_(self.spikes)
         self.seen.add_(self.spikes)
         self.kick_left.sub_(1.0).clamp_(min=0.0)
+        if getattr(self, "rec_cells", None) is not None:
+            # Запись спайков выбранных клеток по шагам (кольцо, на месте — граф CUDA): record_start / record_take.
+            self.rec_buf.index_copy_(0, self.rec_pos.view(1), self.spikes[self.rec_cells].view(1, -1).to(self.rec_buf.dtype))
+            self.rec_pos.add_(1).remainder_(self.rec_buf.shape[0])
 
         if not self._fused():
             # Путь PyTorch: выстреливших в списке шага не больше max_spikes.
@@ -4381,6 +4385,22 @@ class SpikingBrain:
                 raise RuntimeError(message + " — cfg.event_overflow='warn' для диагностики")
 
             print("ВНИМАНИЕ:", message, flush=True)
+
+    def record_start(self, cells: torch.Tensor, max_ms: float) -> None:
+        """Писать спайки клеток cells по шагам (dt) в кольцо на max_ms; граф шага пересобирается."""
+
+        self.rec_cells = cells.to(self.device).long()
+        self.rec_buf = torch.zeros(int(max_ms / self.cfg.dt_ms), len(cells), dtype=torch.uint8, device=self.device)
+        self.rec_pos = torch.zeros((), dtype=torch.long, device=self.device)
+        self._graphs = {}
+
+    def record_take(self) -> torch.Tensor:
+        """Записанное с прошлого взятия: [шаги, клетки] (0/1), кольцо обнуляется."""
+
+        n = int(self.rec_pos)
+        out = self.rec_buf[:n].clone()
+        self.rec_pos.zero_()
+        return out
 
     def observe(
         self,

@@ -1,0 +1,93 @@
+"""
+Возраст мозга по вехам развития речи (CDC «Learn the Signs. Act Early.», 2022: веха — то, что умеют ≥75% детей к
+возрасту; Zubler et al. 2022, https://doi.org/10.1542/peds.2021-052138; страницы https://www.cdc.gov/act-early/milestones/).
+Только вехи речи и памяти, которые можно предъявить чатом словами; прочие (жесты, книга, инструкции) — «не предъявить»,
+не в плюс и не в минус. Возраст — старшая полоса, у которой пройдены все проверяемые вехи, считая младшие.
+Ответы — тем же кодом, что в вебе (brain/server.WordsLife.reply), пластичность выключена (чат — вспоминание);
+веха «с одного раза» учит копию в памяти (файл мозга не меняется).
+
+    PYTHONPATH=. .venv/bin/python tools/age_exam.py brain=чат-по-очереди.pt [pairs=кошка:мяукает,собака:лает]
+        [new=рыба:плывёт] [asks=2]
+"""
+
+from __future__ import annotations
+
+import sys
+
+from brain.mind import Mind
+from brain.server import WordsLife
+
+
+def answer(life: WordsLife, word: str) -> list[str]:
+    out = [x for x in life.reply(word).split("\n") if x.startswith("ответ")]
+    said = out[0].split(":", 1)[1].strip() if out else ""
+    return [] if said.startswith("—") else said.split()
+
+
+def main(o: dict) -> None:
+    mind = Mind.load(o.get("brain", "чат-по-очереди.pt"))
+    mind.cfg.autosave = False
+    life = WordsLife(mind)
+    pairs = [tuple(p.split(":")) for p in o.get("pairs", "кошка:мяукает,собака:лает").split(",")]
+    asks = int(o.get("asks", 2))
+    for _ in range(30):
+        life.live(100.0)                                   # 3 с тишины после загрузки: фон прибора
+
+    log, any_word, partner, ordered, both = [], 0, 0, 0, 0
+    produced: set[str] = set()
+    # Пары спрашиваются в обе стороны: «3+ слова» — по всему словарю мозга, не только по первым словам пар.
+    for _ in range(asks):
+        for a, b, first, second in [(x, y, x, y) for x, y in pairs] + [(y, x, x, y) for x, y in pairs]:
+            said = answer(life, a)
+            log.append(f"  «{a}» → {' '.join(said) or '— молчит'}")
+            any_word += bool(said)
+            produced.update(w for w in said if w != a)
+            if b in said:
+                partner += 1
+                if a in said:
+                    both += 1
+                    ordered += said.index(first) < said.index(second)     # порядок, как учили
+    n = asks * 2 * len(pairs)
+    vocab = sum(1 for w in life.vocab if not w.startswith("_"))
+    cap = life.port.cfg.words_count
+
+    # Веха «с одного раза»: новая пара — одно прочтение (как в вебе «Прочитать текст»: пластичность и покой после).
+    na, nb = o.get("new", "рыба:плывёт").split(":")
+    fresh = None
+    if len([w for w in life.vocab]) < cap:
+        life.read(f"{na} {nb}.")
+        said = answer(life, na)
+        fresh = nb in said
+        log.append(f"  после одного «{na} {nb}.»: «{na}» → {' '.join(said) or '— молчит'}")
+
+    need = (3 * n + 3) // 4                                 # «большинство»: ≥ 3/4 вопросов
+    rows = [
+        (12, "зовёт особым словом → на знакомое слово отвечает словом", any_word >= need, f"{any_word}/{n}"),
+        (15, "смотрит на названный предмет, пробует 1–2 слова → вспоминает партнёра", partner >= need,
+         f"{partner}/{n}"),
+        (18, "пробует 3+ слова → 3+ разных слова не эхом", len(produced) >= 3, ", ".join(sorted(produced)) or "—"),
+        (24, "два слова вместе → пара в выученном порядке (в обе стороны вопроса — порядок пары)", both > 0 and ordered >= need, f"по порядку {ordered}/{n}"),
+        (30, "около 50 слов", vocab >= 50, f"словарь {vocab}, мест в порту {cap}"),
+        (30, "два слова с действием («собачка бежит») → «A B» по порядку", both > 0 and ordered >= need,
+         f"по порядку {ordered}/{n}"),
+        (36, "учится слову с одного раза (Carey & Bartlett 1978)", bool(fresh),
+         "нет мест в порту" if fresh is None else ("да" if fresh else "нет")),
+        (36, "разговор в 2 обмена", False, "механизма нет (вопрос без контекста прошлого)"),
+    ]
+    skipped = ["12: машет «пока», понимает «нет»", "15: следует жесту, указывает", "18: одношаговое указание",
+               "24: показывает в книге и части тела", "30: называет в книге, «я/мы»", "36: задаёт вопросы, своё имя"]
+    print("\n".join(log))
+    age = 0
+    for band in sorted({r[0] for r in rows}):
+        if not all(r[2] for r in rows if r[0] == band):
+            break
+        age = band
+    for months, text, ok, note in rows:
+        print(f"  {months:2d} мес  {'✓' if ok else '✗'}  {text} ({note})")
+    print("  не предъявить чатом: " + "; ".join(skipped))
+    print(f"ВОЗРАСТ ПО ВЕХАМ РЕЧИ: {age} мес" + (" (ни одна полоса не пройдена)" if age == 0 else "")
+          + " — без зрения, слуха звуков и тела")
+
+
+if __name__ == "__main__":
+    main(dict(kv.split("=", 1) for kv in sys.argv[1:]))

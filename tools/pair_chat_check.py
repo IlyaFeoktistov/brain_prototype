@@ -55,7 +55,8 @@ def main(o: dict) -> None:
         cfg.speech_snr = (int(k_), float(mv_))                 # SNr → VA/VLa: входов и PSP (речевой выход)
     if o.get("only"):
         cfg.only_areas = tuple(o["only"].split(","))         # мозг из зон цепи (ROADMAP «Порядок сборки»)
-    cfg.size = "81000"
+    # Зона seq — с заданным числом клеток (4832) вычитается из бюджета размера: бюджет больше на неё, прочие зоны прежние.
+    cfg.size = str(81000 + (4832 if o.get("seq") == "1" else 0))
     cfg.event_overflow = "warn"
     cfg.save_path = f"runs/pair_chat_s{cfg.seed}.pt"
     # learned=1: мозг после учёбы сохраняется в runs/learned_s<зерно>.pt; есть файл — грузится, учёба пропускается.
@@ -196,8 +197,13 @@ def main(o: dict) -> None:
         m0 = zm.area.E.start
     orig_read = Murmur.read
 
+    seqr: dict = {}
+    seq0 = b.areas["seq"].E.start if "seq" in b.areas else None
+
     def spy2(self, rates, ms):
         for w in self.pick:
+            if seq0 is not None:
+                seqr.setdefault(w, []).append(float(rates[seq0 + w * 150: seq0 + (w + 1) * 150].mean()))
             cortex.setdefault(w, []).append(float(rates[l23[w]].mean()))
             memr.setdefault(w, []).append(float(rates[m0 + zm.members[w]].mean()))
             if bg:
@@ -218,6 +224,7 @@ def main(o: dict) -> None:
         thal.clear()
         mot.clear()
         seen.clear()
+        seqr.clear()
         out = life.reply(text).split("\n")
         if o.get("wins") == "1":
             dump.append((text, {life.vocab[w]: list(v) for w, v in mot.items() if not life.vocab[w].startswith("_")}))
@@ -225,6 +232,9 @@ def main(o: dict) -> None:
         ctx = " | ".join(f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(cortex.items()) if not life.vocab[w].startswith("_"))
         print(f"> {text}\n" + "\n".join(x for x in out if x.startswith("ответ")) + f"\n  прибор: {diag}"
               + f"\n  кора L2/3 плиток в ответе, Гц: {ctx}"
+              + ("\n  seq подгруппы в ответе, Гц: " + " | ".join(
+                  f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(seqr.items())
+                  if not life.vocab[w].startswith("_")) if seqr else "")
               + "\n  ансамбли памяти в ответе, Гц: " + " | ".join(
                   f"{life.vocab[w]} {sum(v) / len(v):.1f}" for w, v in sorted(memr.items()) if not life.vocab[w].startswith("_"))
               + ("\n  SNr каналов слов в ответе, Гц: " + " | ".join(
@@ -295,6 +305,24 @@ def main(o: dict) -> None:
         return (f"веса кошка→кошка {m(k_, k_):.1f}, кошка→мяукает {m(k_, mj):.1f}, мяукает→кошка {m(mj, k_):.1f}, "
                 f"кошка→собака {m(k_, so):.1f}, фон E→E {float(W.sum() / zm.mask[:NE, :NE].sum()):.2f}")
     zm_ids = [w for w in range(len(life.vocab)) if not life.vocab[w].startswith("_")]
+
+    def seq_report():
+        # Память последовательностей (зона seq): зрелых синапсов между подгруппами слов (пре → пост), подачи и толчки.
+        sz = b.circuits["seq"]
+        core = sz.core
+        nE = core.nE
+        names = [x for x in life.vocab if not x.startswith("_")]
+        ids = {x: i for i, x in enumerate(life.vocab)}
+        mat = core.mature[:core.N, :core.N]
+        parts = []
+        for a in names:
+            for c_ in names:
+                n_ = int(mat[ids[c_] * nE:(ids[c_] + 1) * nE, ids[a] * nE:(ids[a] + 1) * nE].sum())
+                if n_:
+                    parts.append(f"{a}→{c_} {n_}")
+        items = " ".join(f"{x} {int(sz.items[ids[x]])}" for x in names)
+        return (f"seq: зрелых синапсов {', '.join(parts) or 'нет'}; подач {items}; толчков {int(sz.probes)}; "
+                f"потеряно {int(core.dropped)}")
     print(f"до учёбы: {wsum()}", flush=True)
     bw = getattr(cc, "words", None) if ca3 else None
     if bw is not None and getattr(bw, "ec3_hold", False) and not loaded:
@@ -331,6 +359,8 @@ def main(o: dict) -> None:
         probe = (f" | BTSP совпадение: от образов {bw.btsp_probe[0]:.3f}, от фона {bw.btsp_probe[1]:.3f}, "
                  f"след макс. {bw.btsp_probe[2]:.1f} Гц") if bw is not None and getattr(bw, "btsp_probe", None) is not None else ""
         print(f"учёба {k + 1}: {wsum()}{probe} [{time.time() - t0:.0f} с]", flush=True)
+        if "seq" in b.circuits:
+            print("  " + seq_report(), flush=True)
         if str(k + 1) in o.get("probe", "").split(","):
             b.plasticity = False
             tell("кошка")

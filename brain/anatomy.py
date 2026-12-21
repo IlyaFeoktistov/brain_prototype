@@ -263,7 +263,7 @@ def areas(cfg) -> list[AreaSpec]:
          AreaSpec("ca3", "CA3 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca3"], circuit=CA3_CIRCUIT,
                   local_inhibitory=_circuit_inhibitory(CA3_CIRCUIT))),
         # cfg.seq_memory: память последовательностей слов Bouhadjar et al. 2022 (brain/seq_zone.py) — порядок слов.
-        *([AreaSpec("seq", "память последовательностей слов (Bouhadjar 2022)", cells=4832, circuit=SEQ_CIRCUIT,
+        *([AreaSpec("seq", "память последовательностей слов (Bouhadjar 2022)", cells=4800, circuit=SEQ_CIRCUIT,
                     local_inhibitory=_circuit_inhibitory(SEQ_CIRCUIT))] if getattr(cfg, "seq_memory", False) else []),
         _nucleus("ca1", "CA1 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca1"]),
         # ---- зрение и рука (колонки) ----

@@ -85,8 +85,9 @@ class SeqCore:
         """Шаг 0.1 мс; ext [M] — внешние спайки подгрупп; bias_pa [N] — добавочный ток (толчок), пА за шаг (в I1)."""
 
         p, N = self.p, self.N
-        self.xe = self.xe @ self.PE.T
-        self.xi = self.xi @ self.PI.T
+        # Состояние — только на месте (copy_): граф CUDA при повторе читает те же тензоры, переприсваивание теряет шаг.
+        self.xe.copy_(self.xe @ self.PE.T)
+        self.xi.copy_(self.xi @ self.PI.T)
         self.xe[:, 1] += ext.index_select(0, self.sub_of) * self.J_EX
         if bias_pa is not None:
             self.xe[:, 1] += bias_pa
@@ -99,25 +100,25 @@ class SeqCore:
         start = (i_d > p["theta_dAP"]) & ~self.active
         going = self.active & (self.dap > 0)
         ending = self.active & (self.dap == 0)
-        self.dap = torch.where(start, torch.full_like(self.dap, self.n_dap), torch.where(going, self.dap - 1, self.dap))
-        self.active = (self.active | start) & ~ending
+        self.dap.copy_(torch.where(start, torch.full_like(self.dap, self.n_dap), torch.where(going, self.dap - 1, self.dap)))
+        self.active.copy_((self.active | start) & ~ending)
         self.xe[:, 3] = torch.where(self.active, torch.full_like(i_d, p["I_p"]), torch.where(ending, 0.0 * i_d, i_d))
         self.z[:N] = self.z[:N] * self.k_z + start.float()
         free = self.ref_e == 0
         spk = free & (self.xe[:, 0] > p["V_th"])
-        self.ref_e = torch.where(spk, torch.full_like(self.ref_e, self.n_ref), torch.where(free, self.ref_e, self.ref_e - 1))
+        self.ref_e.copy_(torch.where(spk, torch.full_like(self.ref_e, self.n_ref), torch.where(free, self.ref_e, self.ref_e - 1)))
         hold = spk | ~free
         self.xe[:, 0] = torch.where(hold, 0.0 * self.xe[:, 0], self.xe[:, 0])
         self.xe[:, 3] = torch.where(hold, 0.0 * self.xe[:, 3], self.xe[:, 3])
-        self.active = self.active & ~hold
-        self.dap = torch.where(hold, 0 * self.dap, self.dap)
+        self.active.copy_(self.active & ~hold)
+        self.dap.copy_(torch.where(hold, 0 * self.dap, self.dap))
         free_i = self.ref_i == 0
         spk_i = free_i & (self.xi[:, 0] > p["inh_V_th"])
-        self.ref_i = torch.where(spk_i, torch.full_like(self.ref_i, self.n_ref_i),
-                                 torch.where(free_i, self.ref_i, self.ref_i - 1))
+        self.ref_i.copy_(torch.where(spk_i, torch.full_like(self.ref_i, self.n_ref_i),
+                                     torch.where(free_i, self.ref_i, self.ref_i - 1)))
         self.xi[:, 0] = torch.where(spk_i | ~free_i, 0.0 * self.xi[:, 0], self.xi[:, 0])
-        self.ie_prev = torch.zeros_like(self.ie_prev).index_add_(0, self.sub_of, spk.float())
-        self.ei_prev = spk_i.float()
+        self.ie_prev.copy_(torch.zeros_like(self.ie_prev).index_add_(0, self.sub_of, spk.float()))
+        self.ei_prev.copy_(spk_i.float())
         fired = torch.nonzero_static(spk, size=MAX_FIRED, fill_value=N).squeeze(1)
         self.dropped.add_((spk.sum() - MAX_FIRED).clamp(min=0))
         self.x.mul_(self.k_x)

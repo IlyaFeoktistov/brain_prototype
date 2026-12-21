@@ -88,8 +88,8 @@ class SeqZone:
         self.tile_rate += (now - self.tile_rate) * (self.dt / TAU_IN)
         on = self.tile_rate > TRACE_ON
         onset = on & ~self.on_prev
-        self.last_on = torch.where(onset, self.core.t_ms.expand_as(self.last_on), self.last_on)
-        self.on_prev = on
+        self.last_on.copy_(torch.where(onset, self.core.t_ms.expand_as(self.last_on), self.last_on))
+        self.on_prev.copy_(on)
 
     def step(self, ext_mv: torch.Tensor, fired_prev: torch.Tensor, brain_spikes: torch.Tensor):
         c = self.core

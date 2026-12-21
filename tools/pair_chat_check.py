@@ -63,12 +63,26 @@ def main(o: dict) -> None:
     import os
     learned_path = f"runs/learned_s{cfg.seed}{o.get('tag', '')}.pt"
     loaded = o.get("learned") == "1" and os.path.exists(learned_path)
-    mind = Mind.load(learned_path) if loaded else Mind(cfg)
+    if o.get("base"):
+        # base=<файл>: обученный мозг + зоны этого запуска (флаги и бюджет размера отсюда); учится только новое
+        # (learn_new=0 — учится всё). Прежние зоны не переучиваются.
+        def extend(c):
+            c.seq_memory, c.size, c.only_areas = cfg.seq_memory, cfg.size, cfg.only_areas
+        mind = Mind.load_extended(o["base"], extend)
+        new_areas = [nm for nm in mind.brain.areas if nm not in __import__("torch").load(
+            o["base"], map_location="cpu", weights_only=False, mmap=True)["config"]["only_areas"]]
+        if o.get("learn_new", "1") == "1":
+            mind.brain.learn_only = set(new_areas)
+        print(f"поверх {o['base']}: новые зоны {new_areas}, учится {'только новое' if o.get('learn_new', '1') == '1' else 'всё'}",
+              flush=True)
+        loaded = False
+    else:
+        mind = Mind.load(learned_path) if loaded else Mind(cfg)
     mind.cfg.autosave = False
     b = mind.brain
     print(f"{'загружен ' + learned_path if loaded else 'собран'}: {b.n:,} нейронов, зоны {', '.join(b.areas)} "
           f"[{time.time() - t0:.0f} с]", flush=True)
-    if not loaded:
+    if not loaded and not o.get("base"):
         develop(mind, float(o.get("develop", 5)))
     if o.get("rest_only") == "1":
         r = b.observe(3000.0, None)
@@ -321,6 +335,8 @@ def main(o: dict) -> None:
                 if n_:
                     parts.append(f"{a}→{c_} {n_}")
         items = " ".join(f"{x} {int(sz.items[ids[x]])}" for x in names)
+        items += "; начал/звучит с: " + " ".join(f"{x} {int(sz.onsets[ids[x]])}/{float(sz.on_ms[ids[x]]) / 1e3:.0f}"
+                                                for x in names)
         return (f"seq: зрелых синапсов {', '.join(parts) or 'нет'}; подач {items}; толчков {int(sz.probes)}; "
                 f"потеряно {int(core.dropped)}")
     print(f"до учёбы: {wsum()}", flush=True)

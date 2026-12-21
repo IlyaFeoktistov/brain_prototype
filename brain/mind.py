@@ -125,3 +125,73 @@ class Mind:
 
         return mind
 
+    @classmethod
+    def load_extended(cls, path: str, configure, device: str | None = None) -> "Mind":
+        """
+        Обученный мозг + новые зоны: конфиг из файла правит configure(cfg) (флаги новых зон, бюджет размера), мозг
+        собирается заново, выученное прежних зон переносится по номерам клеток. Проводка прежних зон при той же
+        затравке и том же устройстве та же — это проверяется (синапс в синапс), иначе ошибка. Новые зоны — как
+        после сборки (без развития). Учить заново прежнее не нужно — только новое.
+        """
+
+        path = brain_path(path)
+        state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        if state.get("version") != FORMAT_VERSION:
+            raise ValueError(f"Неизвестная версия сохранения: {state.get('version')}")
+        cfg = BrainConfig.from_dict(state["config"])
+        if device:
+            cfg.device = device
+        old_names = [a.name for a in cfg.areas]
+        configure(cfg)
+        cfg.areas, cfg.pathways = (), ()                  # зоны и пути — заново по анатомии с новыми флагами
+        mind = cls(cfg)
+        b = mind.brain
+        old = state["brain"]
+        dyn = old["dynamic"]
+        added = [nm for nm in b.areas if nm not in old_names]
+        if [nm for nm in b.areas if nm in old_names] != old_names:
+            raise ValueError(f"прежние зоны {old_names} собрались не все или не в том порядке: {list(b.areas)}")
+        # Номер прежней клетки → новый: прежние зоны по порядку, затем служебные места (пустышки) после клеток.
+        n_old = len(old["homeostasis"]["homeo_shift"]) if old.get("homeostasis") else b.n - sum(
+            b.areas[nm].cells.stop - b.areas[nm].cells.start for nm in added)
+        slots_old = n_old + b.DUMMY_NEURONS
+        parts = [torch.arange(b.areas[nm].cells.start, b.areas[nm].cells.stop) for nm in old_names]
+        idx = torch.cat(parts + [torch.arange(b.n, b.n_slots)])
+        if len(idx) != slots_old:
+            raise ValueError(f"клеток прежних зон {len(idx)} против {slots_old} в файле")
+        idx = idx.to(b.device)
+        syn = old["synapses"]
+        pre = idx[syn["net_pre"].to(b.device).long()]
+        if pre.shape != b.net_pre.shape or not torch.equal(pre, b.net_pre.long()):
+            raise ValueError("проводка прежних зон не совпала с файлом (другая затравка, устройство или анатомия)")
+        fresh = b._snapshot()
+        out = {}
+        for name, value in dyn.items():
+            if name.startswith("circuit:"):
+                out[name] = value
+                continue
+            cur = fresh[name]
+            value = value.to(cur.device)
+            k = value.shape[0] // slots_old if value.dim() and value.shape[0] % slots_old == 0 else 0
+            if k and cur.shape[0] == b.n_slots * k:
+                # По клетке (k = 1) или по веткам дендрита клетки (k веток подряд).
+                cur = cur.clone().view(b.n_slots, k, *cur.shape[1:])
+                cur[idx] = value.view(slots_old, k, *value.shape[1:]).to(cur.dtype)
+                cur = cur.reshape(b.n_slots * k, *cur.shape[2:])
+            elif value.shape == cur.shape:
+                cur = value
+            else:
+                raise ValueError(f"состояние {name}: {tuple(value.shape)} в файле, {tuple(cur.shape)} в мозге")
+            out[name] = cur
+        for name, value in fresh.items():
+            out.setdefault(name, value)                   # сети новых зон — как после сборки
+        homeo = {}
+        for k, v in (old.get("homeostasis") or {}).items():
+            full = torch.zeros(b.n, device=b.device)
+            full[idx[:n_old]] = v.to(b.device)
+            homeo[k] = full
+        b.load_state_dict({"dynamic": out, "time_ms": old["time_ms"], "homeostasis": homeo,
+                           "synapses": {**syn, "net_pre": b.net_pre.clone()}, "generator": old["generator"]})
+        cfg.save_path = str(path)
+        return mind
+

@@ -4294,10 +4294,12 @@ class SpikingBrain:
         use_graph = self.device.type == "cuda"
         self.set_clock()
 
-        for c in self.circuits.values():
+        learn_only = getattr(self, "learn_only", None)
+        for name, c in self.circuits.items():
             # Сети зон со своей пластичностью (bg_pfc, этап «в») учатся вместе с мозгом; граф — по ключу.
+            # learn_only (набор имён зон) — учится только новое поверх загруженного обученного (Mind.load_extended).
             if getattr(c, "follow_brain", False):
-                c.learning = self.plasticity
+                c.learning = self.plasticity and (learn_only is None or name in learn_only)
 
         key = (self.plasticity, self.dc_on, self.us_on, self.teach_on,
                tuple(bool(getattr(c, "learning", False)) for c in self.circuits.values()))

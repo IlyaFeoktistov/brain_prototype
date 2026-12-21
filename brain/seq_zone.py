@@ -77,6 +77,8 @@ class SeqZone:
         self.follow_brain = True
         self.probes = torch.zeros((), device=dev)               # для отчёта: толчков
         self.items = torch.zeros(n_words, device=dev)            # для отчёта: подач слов из буфера
+        self.on_ms = torch.zeros(n_words, device=dev)            # для отчёта: время, когда слово «звучит», мс
+        self.onsets = torch.zeros(n_words, device=dev)           # для отчёта: начал звучания
 
     @property
     def dropped(self) -> torch.Tensor:
@@ -89,6 +91,8 @@ class SeqZone:
         on = self.tile_rate > TRACE_ON
         onset = on & ~self.on_prev
         self.last_on.copy_(torch.where(onset, self.core.t_ms.expand_as(self.last_on), self.last_on))
+        self.on_ms += on.float() * self.dt
+        self.onsets += onset.float()
         self.on_prev.copy_(on)
 
     def step(self, ext_mv: torch.Tensor, fired_prev: torch.Tensor, brain_spikes: torch.Tensor):

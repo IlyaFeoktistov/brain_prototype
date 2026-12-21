@@ -162,6 +162,8 @@ CA3_CIRCUIT = "hippocampus/ca3_kopsick.json"
 DG_CIRCUIT = "hippocampus/dg_chavlis.json"
 # CA3 Ecker et al. 2022 — спонтанный повтор выученного (brain/ecker_zone.py; cfg.ca3_ecker): 8000 PC, 150 BC.
 CA3_ECKER_CIRCUIT = "hippocampus/ca3_ecker.json"
+# Память последовательностей слов Bouhadjar et al. 2022 (brain/seq_zone.py; cfg.seq_memory): 32 × (150 E + 1 I).
+SEQ_CIRCUIT = "memory/seq_bouhadjar.json"
 # Периринальная кора Samarth 2017 (brain/prc_samarth.py; cfg.prc_zone).
 PRC_CIRCUIT = "cortex/prc_samarth.json"
 # Память пар — упрощение (brain/lkd_memory.py; cfg.pair_memory).
@@ -260,6 +262,9 @@ def areas(cfg) -> list[AreaSpec]:
                   local_inhibitory=_circuit_inhibitory(CA3_ECKER_CIRCUIT)) if getattr(cfg, "ca3_ecker", False) else
          AreaSpec("ca3", "CA3 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca3"], circuit=CA3_CIRCUIT,
                   local_inhibitory=_circuit_inhibitory(CA3_CIRCUIT))),
+        # cfg.seq_memory: память последовательностей слов Bouhadjar et al. 2022 (brain/seq_zone.py) — порядок слов.
+        *([AreaSpec("seq", "память последовательностей слов (Bouhadjar 2022)", cells=4832, circuit=SEQ_CIRCUIT,
+                    local_inhibitory=_circuit_inhibitory(SEQ_CIRCUIT))] if getattr(cfg, "seq_memory", False) else []),
         _nucleus("ca1", "CA1 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca1"]),
         # ---- зрение и рука (колонки) ----
         # V1 — простые клетки L4 (вход сетчатки) и сложные L2/3 (Hubel &

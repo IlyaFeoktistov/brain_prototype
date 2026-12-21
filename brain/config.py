@@ -1431,6 +1431,8 @@ class BrainConfig:
     # Удержание слова клетками стойкой активности EC III (Jochems & Yoshida 2015, brain/ec3_persistent.py) вместо следа
     # τ 2 с с порогом: связывание слов, прозвучавших по очереди с паузой (CA3 Ecker, при учёбе — ACh).
     ec3_hold: bool = False
+    # Память последовательностей слов Bouhadjar et al. 2022 (зона «seq», brain/seq_zone.py) — порядок слов.
+    seq_memory: bool = False
     # CA3 Ecker: саморегуляция частоты острых волн (Norimoto 2018) вместо нормировки входа клетки 144 нС.
     swr_depression: bool = False
     # Множитель STDP PC → PC CA3 при памяти пар на CA3 (A₊ и A₋ авторов разом) — УПРОЩЕНИЕ (ISSUES 61): у авторов

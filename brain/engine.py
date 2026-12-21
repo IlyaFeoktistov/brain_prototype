@@ -3177,6 +3177,13 @@ class SpikingBrain:
                               ach_suppression=float(self.cfg.ach_suppression),
                               ec3_hold=bool(getattr(self.cfg, "ec3_hold", False)),
                               swr_depression=bool(getattr(self.cfg, "swr_depression", False)))
+            elif net.get("model") == "bouhadjar":
+                # Память последовательностей слов (brain/seq_zone.py): вход — плитки L4, выход — L2/3 плиток.
+                from brain.lkd_memory import word_tiles
+                from brain.seq_zone import SeqZone
+
+                c = SeqZone(area, self.cfg.dt_ms, self.device, self.generator, word_tiles(self, "L4"),
+                            word_tiles(self, "L23"), self.decay_m, self.cfg.seed)
             elif net.get("model") == "lkd2014":
                 # Память пар — упрощение (brain/lkd_memory.py, ISSUES 61): вход — клетки L4 плиток слов, выход — L2/3.
                 from brain.lkd_memory import LKDZone, word_tiles

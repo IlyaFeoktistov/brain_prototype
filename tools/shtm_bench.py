@@ -23,7 +23,18 @@ VOCAB = ["A", "B", "C", "D", "E", "F"]
 
 def main(o: dict) -> None:
     torch.set_num_threads(2)
-    net = SpikingTM(seed=int(o.get("seed", 1)), device=o.get("device", "cpu"))
+    core = o.get("core") == "1"
+    if core:
+        # Ядро для мозга (brain/seq_core.py, без ветвлений Python) — сверка с переносом brain/shtm.py.
+        from brain.seq_core import SeqCore
+
+        net = SeqCore(6, 150, int(o.get("seed", 1)), o.get("device", "cpu"))
+        zero = torch.zeros(6, device=net.dev)
+        net.step = lambda e: (net.substep(zero if e is None else e.to(net.dev), True), None)
+        net.state = lambda: {"Pm": net.Pm[:-1, :-1].cpu(), "Pmin": net.Pmin[:-1, :-1].cpu(),
+                             "conn": net.conn[:-1, :-1].cpu()}
+    else:
+        net = SpikingTM(seed=int(o.get("seed", 1)), device=o.get("device", "cpu"))
     p = net.p
     dt, nE, M = net.dt, net.nE, net.M
     episodes = int(o.get("episodes", 85))
@@ -89,7 +100,7 @@ def main(o: dict) -> None:
             fp += float((out - target).clamp(min=0).sum()) / len(SEQS)
             act += active[(ep, s)] / nE / len(SEQS)
         rows.append((ep, err, fp, act))
-    torch.save(net.state(), f"runs/shtm_s{o.get('seed', 1)}.pt")        # выученная сеть — для воспроизведения
+    torch.save(net.state(), f"runs/shtm{'_core' if core else ''}_s{o.get('seed', 1)}.pt")        # выученная сеть — для воспроизведения
     conv = next((ep for ep, e, _, _ in rows if e < 0.01), None)
     for ep, e, f, a in rows:
         if ep % 5 == 0 or ep == episodes:

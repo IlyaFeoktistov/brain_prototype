@@ -33,7 +33,8 @@ def main(o: dict) -> None:
                           "bg_hippo": bg and o.get("hippo") == "1" and not ecker,   # с Ecker вспомненное идёт через кору
                           "bg_gpe_snr_diffuse": bg and o.get("diffuse", "1") == "1",
                           "speech_out": bg and o.get("speech") == "1",
-                          "bg_channel_scaling": bg and o.get("scale") == "1"})         # речевой выход: SNr → VA/VLa → моторная  # diffuse=0 — GPe→SNr по каналам
+                          "bg_channel_scaling": bg and o.get("scale") == "1",
+                          "seq_memory": o.get("seq") == "1"})   # seq=1 — память последовательностей слов (порядок)
     cfg.pair_memory_gain = float(o.get("gain", cfg.pair_memory_gain))
     cfg.pair_ca3_gain = float(o.get("ca3_gain", cfg.pair_ca3_gain))
     cfg.bg_channel_rate = o.get("rate", "1") == "1"       # rate=0 — прежний прямой вход плиток в каналы BG

@@ -316,6 +316,7 @@ class WordsLife:
         self._observe(self.OFF_MS - self.READ_MS)
         return rest, r / self.READ_MS
 
+    REST_AFTER_READ_MS = 15_000.0   # покой после чтения с swr_depression: частота событий сходится за ~10–15 с
     BOUNDARY_MS = 3000.0     # граница между предложениями при чтении: провал ACh — стойкая стрельба EC III гаснет
 
     def read(self, text: str) -> str:
@@ -356,6 +357,14 @@ class WordsLife:
                     self._observe(self.BOUNDARY_MS)
                     if hold:
                         words_z.ach_gate.fill_(1.0)
+            if getattr(z, "swr_depression", False):
+                # Покой после чтения (как сон после учёбы, Norimoto 2018): острые волны сами ослабляют синапсы, судорога
+                # выученного сходится к редким событиям (cfg.swr_depression, runs/ec3_swr_s1.log).
+                z.rest_mode.fill_(1.0)
+                try:
+                    self._observe(self.REST_AFTER_READ_MS)
+                finally:
+                    z.rest_mode.fill_(0.0)
         finally:
             b.plasticity = False
         out = f"прочитано {n_sent} предложений, {heard} слов; словарь порта {len(self.vocab)}/{self.port.cfg.words_count}"

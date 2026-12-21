@@ -43,6 +43,7 @@ def main(o: dict) -> None:
     cfg.pair_ca3_trace_ms = float(o.get("hold", cfg.pair_ca3_trace_ms))   # τ удержания слова в CA3, мс
     if o.get("compile") == "0":
         cfg.compile_step = False                             # шаг без torch.compile (сверка: не артефакт ли сборки)
+    cfg.swr_depression = o.get("swr") == "1"              # острые волны ослабляют синапсы вместо нормировки (rest=мс покоя)
     cfg.ec3_hold = o.get("ec3") == "1"                    # удержание слова EC III (стойкая активность), с mem=ecker
     cfg.pair_ca3_pattern = int(o.get("pattern", 0))         # клеток в образе слова CA3 (0 — доля авторов)
     cfg.ca3_btsp = o.get("btsp") == "1"                    # BTSP в CA3: связывание слов по очереди (окно секунд)
@@ -255,11 +256,20 @@ def main(o: dict) -> None:
                 sel = (word[pre] == a) & (word[post] == c)
                 return float(w[sel].mean()) if bool(sel.any()) else float("nan")
             tot = torch.zeros(N_PC + 1, device=w.device).index_add_(0, post, w)
-            ids = {life.vocab[x]: x for x in zm_ids}
-            k_, mj, so = ids["кошка"], ids["мяукает"], ids["собака"]
-            return (f"веса кошка→кошка {m(k_, k_):.2f}, кошка→мяукает {m(k_, mj):.2f}, мяукает→кошка {m(mj, k_):.2f}, "
-                    f"кошка→собака {m(k_, so):.2f}, все {float(w.mean()):.3f} нС, вход клетки кошки "
-                    f"{float(tot[cc.words.members[k_]].mean()):.0f} нС, потолок {WMAX:.1f}")
+            ids = {x: i for i, x in enumerate(life.vocab)}
+            # Слова сводки — из пар опыта (pair1 «A+B», pair2 «B+C» или «C+D»): A, B и первое слово pair2, если оно другое.
+            import re as re_
+            p1 = re_.split(r"[+ ]", o.get("pair1", "кошка+мяукает"))
+            p2 = re_.split(r"[+ ]", o.get("pair2", "собака+лает"))
+            na, nb = p1[0], p1[1]
+            nc = p2[1] if p2[0] == nb else p2[0]
+            k_, mj, so = ids.get(na), ids.get(nb), ids.get(nc)
+            if None in (k_, mj, so):
+                return "веса: слов пар ещё нет в словаре"
+            return (f"веса {na}→{na} {m(k_, k_):.2f}, {na}→{nb} {m(k_, mj):.2f}, {nb}→{na} {m(mj, k_):.2f}, "
+                    f"{nb}→{nc} {m(mj, so):.2f}, {na}→{nc} {m(k_, so):.2f}, все {float(w.mean()):.3f} нС, вход клетки "
+                    f"{na} {float(tot[cc.words.members[k_]].mean()):.0f}, {nb} {float(tot[cc.words.members[mj]].mean()):.0f} нС, "
+                    f"потолок {WMAX:.1f}")
         if ca3:
             syn = cc.is_pp.nonzero(as_tuple=True)[0]
             pre = cc.stp_pre[cc.syn_s[syn]]
@@ -324,6 +334,16 @@ def main(o: dict) -> None:
             b.plasticity = False
             tell("кошка")
             b.plasticity = True
+    if o.get("rest") and ecker and getattr(cc, "swr_depression", False):
+        # Покой после учёбы при пластичности (ACh низкий, как сон после учёбы у Norimoto 2018): острые волны сами
+        # ослабляют синапсы, частота событий сходится. По секундам: спайков PC в событиях, веса пары.
+        cc.rest_mode.fill_(1.0)
+        for s_ in range(int(float(o["rest"]) / 1000)):
+            sp0 = float(cc.swr_spikes)
+            for _ in range(10):
+                life.live(100.0)
+            print(f"  покой {s_ + 1} с: спайков PC в событиях {float(cc.swr_spikes) - sp0:.0f}; {wsum()}", flush=True)
+        cc.rest_mode.fill_(0.0)
     b.plasticity = False
     if o.get("learned") == "1" and (not loaded or more):
         if loaded:

@@ -64,6 +64,18 @@ EC3_IN_NA = 0.3
 EC3_HOLD_HZ = 5.2
 TAU_EC3 = 200.0                  # мс, сглаживание частоты группы EC III (20 клеток × 5 Гц — ~20 спайков за окно)
 MF_HOLD_HZ = 60.0
+# Саморегуляция частоты острых волн вместо нормировки входа (cfg.swr_depression): каждая острая волна ослабляет синапсы
+# (NMDA-зависимое долговременное ослабление; без волн его нет; частота волн 0.48/с наивные — 0.88/с после новой
+# обстановки) — Norimoto et al. 2018, https://doi.org/10.1126/science.aao0702. Здесь: спайк PC во время события
+# умножает все входы PC → PC клетки на exp(−SWR_DEPRESSION) — чем чаще волны, тем сильнее ослабление, частота сходится
+# сама; ослабление общее для входов клетки — общему слову делить нечего (нормировка 144 нС сжимала кошка→пьёт до 1.06).
+# Только в покое при пластичности (ACh низкий: rest_mode, как сон после учёбы у Norimoto); STDP в покое молчит.
+# [подобрано: судорога ~100 Гц за 1 с ослабляет вход вдвое (0.007), обычное событие ~9 спайков на клетку — на ~4%;
+# у мышей те же −20–30% — за часы сна, у нас сжатие времени]. Не сделано: сильные синапсы (грибовидные шипики)
+# у авторов не уменьшаются.
+SWR_DEPRESSION = 0.005
+SWR_TAU_FAST, SWR_TAU_SLOW = 5.0, 2000.0     # мс: частота популяции PC в событии и фон
+SWR_FACTOR, SWR_MIN_HZ = 3.0, 2.0            # событие: частота PC выше фона ×3 и не ниже 2 Гц на клетку
 MAX_FIRED = 256                  # выстреливших PC за подшаг 0.1 мс (больше — потеря, счёт dropped)
 
 
@@ -149,7 +161,7 @@ class Words:
 class EckerZone:
     def __init__(self, area, dt: float, device: torch.device, generator: torch.Generator, word_l4, word_l23,
                  decay_m: torch.Tensor, seed: int, trace_ms: float = TAU_TRACE, ach_suppression: float = 0.0,
-                 ec3_hold: bool = False):
+                 ec3_hold: bool = False, swr_depression: bool = False):
         if area.E.size != N_PC or area.I.size != N_BC or area.I.start != area.E.stop:
             raise ValueError(f"CA3 Ecker: нужно {N_PC} PC и {N_BC} BC подряд, в зоне {area.E.size} и {area.I.size}")
         self.area, self.device, self.dt = area, device, dt
@@ -201,6 +213,12 @@ class EckerZone:
         self.fired = torch.zeros(self.n, dtype=torch.bool, device=dev)
         self.v = torch.cat([self.pc.v, self.bc.v])
         self.pc_rate_ms = torch.zeros((), device=dev)          # для отчёта: спайков PC за прошлый шаг мозга
+        self.swr_depression = bool(swr_depression)
+        self.rest_mode = torch.zeros((), device=dev)           # 1 — покой при пластичности (ACh низкий), см. SWR_DEPRESSION
+        self.swr_fast = torch.zeros((), device=dev)            # частота PC, Гц на клетку (τ SWR_TAU_FAST)
+        self.swr_slow = torch.full((), 1.0, device=dev)        # её фон (τ SWR_TAU_SLOW)
+        self.swr_cnt = torch.zeros(N_PC + 1, device=dev)       # спайков клетки в событиях с прошлого advance_clock
+        self.swr_spikes = torch.zeros((), device=dev)          # для отчёта: спайков PC в событиях (копится)
 
     def _build_table(self, rows: torch.Tensor, cols: torch.Tensor, vals: torch.Tensor) -> None:
         """Таблицы PC → PC: исходящие [N_PC + 1, D] (пустышка N_PC, вес 0) и места входящих [N_PC + 1, Din]."""
@@ -248,7 +266,12 @@ class EckerZone:
         # PC → PC по событиям: строки пришедших (вес на момент прихода).
         self.x_pp.zero_()
         self.x_pp.index_add_(0, self.out_post[arrived].reshape(-1), self.w.view(-1, self.D)[arrived].reshape(-1))
-        self.pc_e.add(self.x_pp[:N_PC] * (self.encode_scale if learn else self.engage_scale))
+        if learn and self.swr_depression:
+            # Покой при пластичности: рекуррентные как наяву (engage_scale), запись — по encode_scale.
+            r = self.rest_mode
+            self.pc_e.add(self.x_pp[:N_PC] * (self.encode_scale * (1.0 - r) + self.engage_scale * r))
+        else:
+            self.pc_e.add(self.x_pp[:N_PC] * (self.encode_scale if learn else self.engage_scale))
         for ring, d, spk in ((self.ring_ip, self.d_ip, spk_pc), (self.ring_pi, self.d_pi, spk_bc),
                              (self.ring_ii, self.d_ii, spk_bc)):
             j = (self.tick % d).view(1)
@@ -264,6 +287,16 @@ class EckerZone:
         self.pc_mf.add(mf.float() * W_PC_MF)
         if learn:
             self._stdp(fired)
+            if self.swr_depression:
+                hz = spk_pc.float().mean() * (1000.0 / DT)
+                self.swr_fast.mul_(math.exp(-DT / SWR_TAU_FAST)).add_(hz * (1.0 - math.exp(-DT / SWR_TAU_FAST)))
+                in_ev = (self.swr_fast > torch.clamp(self.swr_slow * SWR_FACTOR, min=SWR_MIN_HZ)).float()
+                # Фон — только вне событий (иначе судорога поднимает порог сама себе).
+                k = (1.0 - math.exp(-DT / SWR_TAU_SLOW)) * (1.0 - in_ev)
+                self.swr_slow.add_((hz - self.swr_slow) * k)
+                e = spk_pc.float() * (in_ev * self.rest_mode)
+                self.swr_cnt[:N_PC].add_(e)
+                self.swr_spikes.add_(e.sum())
         self.tick.add_(1)
         return torch.cat([spk_pc, spk_bc])
 
@@ -273,6 +306,8 @@ class EckerZone:
         self.a_pre.mul_(self.k_stdp)
         self.a_post.mul_(self.k_stdp)
         ok = (fired < N_PC).float()
+        if self.swr_depression:
+            ok = ok * (1.0 - self.rest_mode)                 # покой: STDP молчит (см. SWR_DEPRESSION)
         if self.words is not None and self.words.ec3_hold:
             # Запись — только при ацетилхолине (Hasselmo 2006, https://doi.org/10.1016/j.conb.2006.09.002): на границе
             # события (ach_gate 0) STDP молчит. Правило авторов только усиливает, и 3 с границы раздавали вес случайным
@@ -329,6 +364,11 @@ class EckerZone:
     def advance_clock(self, steps: int) -> None:
         """Вне графа, когда зона училась: гетеросинаптическая нормировка входа клетки PC → PC до NORM_NS."""
 
+        if self.swr_depression:
+            # Вместо нормировки — ослабление от острых волн (SWR_DEPRESSION) по накопленным спайкам клеток в событиях.
+            self.w.mul_(torch.exp(-SWR_DEPRESSION * self.swr_cnt[self.out_post.reshape(-1)]))
+            self.swr_cnt.zero_()
+            return
         tot = torch.zeros(N_PC + 1, device=self.device).index_add_(0, self.out_post.reshape(-1), self.w)
         fac = (NORM_NS / tot.clamp(min=1e-9)).clamp(max=1.0)
         fac[N_PC] = 1.0
@@ -339,6 +379,8 @@ class EckerZone:
     def _tensors(self) -> dict:
         t = {"w": self.w, "a_pre": self.a_pre, "a_post": self.a_post, "tick": self.tick, "ring_pp": self.ring_pp,
              "ring_ip": self.ring_ip, "ring_pi": self.ring_pi, "ring_ii": self.ring_ii, "dropped": self.dropped}
+        if self.swr_depression:
+            t.update({"swr_fast": self.swr_fast, "swr_slow": self.swr_slow, "swr_cnt": self.swr_cnt})
         for name, p in (("pc", self.pc), ("bc", self.bc)):
             t.update({f"{name}_v": p.v, f"{name}_w": p.w, f"{name}_ref": p.ref})
         for name in ("pc_e", "pc_mf", "pc_i", "bc_e", "bc_i"):

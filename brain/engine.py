@@ -3175,7 +3175,8 @@ class SpikingBrain:
                               word_tiles(self, "L4") if words else [], word_tiles(self, "L23") if words else [],
                               self.decay_m, self.cfg.seed, getattr(self.cfg, "pair_ca3_trace_ms", 2000.0),
                               ach_suppression=float(self.cfg.ach_suppression),
-                              ec3_hold=bool(getattr(self.cfg, "ec3_hold", False)))
+                              ec3_hold=bool(getattr(self.cfg, "ec3_hold", False)),
+                              swr_depression=bool(getattr(self.cfg, "swr_depression", False)))
             elif net.get("model") == "lkd2014":
                 # Память пар — упрощение (brain/lkd_memory.py, ISSUES 61): вход — клетки L4 плиток слов, выход — L2/3.
                 from brain.lkd_memory import LKDZone, word_tiles

@@ -89,6 +89,7 @@ def main(o: dict) -> None:
             fp += float((out - target).clamp(min=0).sum()) / len(SEQS)
             act += active[(ep, s)] / nE / len(SEQS)
         rows.append((ep, err, fp, act))
+    torch.save(net.state(), f"runs/shtm_s{o.get('seed', 1)}.pt")        # выученная сеть — для воспроизведения
     conv = next((ep for ep, e, _, _ in rows if e < 0.01), None)
     for ep, e, f, a in rows:
         if ep % 5 == 0 or ep == episodes:

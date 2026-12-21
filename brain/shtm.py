@@ -105,6 +105,24 @@ class SpikingTM:
         self.t_step = 0
         self.plastic = True
 
+    def replay_mode(self) -> None:
+        """Режим воспроизведения авторов (experiments/stimulus_timing_analysis/replay.py, helper.derived_parameters):
+        порог сомы ×0.25 (5 мВ), порог дендрита ×0.7 (41.3 пА), вход E → I с ρ на n_E (тормозная — по всей подгруппе);
+        внешний вход и вес зрелых синапсов — прежние. Плато одно поднимает клетку выше порога — цепочка идёт сама."""
+
+        p = self.p
+        p["V_th"] *= 0.25
+        p["theta_dAP"] *= 0.7
+        r_i = p["inh_tau_m"] / p["inh_C_m"]
+        self.J_IE = psp_to_psc(1.2 * p["inh_V_th"] / self.nE, p["inh_tau_m"], p["inh_tau_syn_ex"], r_i)
+        self.plastic = False
+
+    def state(self) -> dict:
+        return {"Pm": self.Pm.cpu(), "Pmin": self.Pmin.cpu(), "conn": self.conn.cpu()}
+
+    def load(self, st: dict) -> None:
+        self.Pm, self.Pmin, self.conn = (st[k].to(self.dev) for k in ("Pm", "Pmin", "conn"))
+
     @property
     def weights(self) -> torch.Tensor:
         return (self.Pm >= self.p["th_perm"]).float() * self.p["Wmax"] * self.conn

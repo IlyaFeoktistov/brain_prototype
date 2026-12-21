@@ -273,6 +273,12 @@ class EckerZone:
         self.a_pre.mul_(self.k_stdp)
         self.a_post.mul_(self.k_stdp)
         ok = (fired < N_PC).float()
+        if self.words is not None and self.words.ec3_hold:
+            # Запись — только при ацетилхолине (Hasselmo 2006, https://doi.org/10.1016/j.conb.2006.09.002): на границе
+            # события (ach_gate 0) STDP молчит. Правило авторов только усиливает, и 3 с границы раздавали вес случайным
+            # совпадениям по всей сети: учёба по очереди — средний вес PC → PC 0.161 против 0.091 разом, пара ×4
+            # слабее и ниже порога острой волны (runs/ec3_full_s1.log).
+            ok = ok * self.words.ach_gate
         w2 = self.w.view(-1, self.D)
         rows = w2[fired]
         upd = (rows + self.a_post[self.out_post[fired]]).clamp(0.0, WMAX)

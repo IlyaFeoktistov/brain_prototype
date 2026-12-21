@@ -148,7 +148,7 @@ def main(o: dict) -> None:
             for w, z in getattr(self, "last_z", {}).items():
                 old = seen.get(w, (-1e9, 0.0, 0.0))
                 if z > old[0]:
-                    seen[w] = (z, float(rates[self.cells][self.pick[w]].mean()), self.mean[w])
+                    seen[w] = (z, float(rates[self.cells][self.tiles[w]].mean()), self.mean.get(w, 0.0))   # весь словарь рта
             return out
         for w, idx in self.pick.items():
             x = float((rates[self.cells][idx] * ms / 1000.0 >= 1.0).float().mean())
@@ -290,7 +290,8 @@ def main(o: dict) -> None:
         for _ in range(100):
             life.live(100.0)     # 10 с тишины: кальций EC III после вопросов спадает, иначе клетка загорается с ACh учёбы
     b.plasticity = True
-    for k in range(0 if loaded else int(o.get("reps", 6))):
+    more = int(o.get("more", 0))                         # more=N: доучить загруженный мозг ещё N повторов
+    for k in range(more if loaded else int(o.get("reps", 6))):
         if bw is not None and getattr(bw, "btsp_on", False):
             bw.btsp_probe = [0.0, 0.0, 0.0]
         for pair in (o.get("pair1", "кошка+мяукает"), o.get("pair2", "собака+лает")):
@@ -324,7 +325,9 @@ def main(o: dict) -> None:
             tell("кошка")
             b.plasticity = True
     b.plasticity = False
-    if o.get("learned") == "1" and not loaded:
+    if o.get("learned") == "1" and (not loaded or more):
+        if loaded:
+            learned_path = learned_path.replace(".pt", f"_m{more}.pt")
         mind.save(learned_path)
         print(f"сохранён {learned_path}", flush=True)
     for _ in range(50):

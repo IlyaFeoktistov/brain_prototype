@@ -237,6 +237,11 @@ class WordsLife:
 
         self.mind = mind
         self.brain = mind.brain
+        # Чат — вспоминание, чтение (read) — запись: пластичность включается только на время чтения. С пластичностью
+        # CA3 в режиме записи — PC → PC ослаблены ацетилхолином (encode_scale, Hasselmo 2006,
+        # https://doi.org/10.1016/j.conb.2006.09.002), по подсказке партнёр не всплывает: загруженный «чат-память»
+        # в вебе отвечал «кошка» → «кошка», с выключенной — «мяукает кошка» с первой реплики (runs/warm_test3.py).
+        self.brain.plasticity = False
         self.port = Words.of(self.brain) if "words" in mind.cfg.organs else None
         self.line, self.gaze, self.pointer = "", 0.0, None
         self.halt = False

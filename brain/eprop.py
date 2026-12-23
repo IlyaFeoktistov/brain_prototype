@@ -47,11 +47,19 @@ class EpropALIF:
     def run(self, x: torch.Tensor, window: int, target: torch.Tensor | None, reg_f0: float = 0.01,
             reg_c: float = 1.0, learn: bool = True):
         """
-        x [B, T, n_in] — входные спайки; выход считается по последним window шагам (класс target [B]).
-        Возвращает (логиты окна [B, window, n_out], спайки [B, T, n_rec], градиенты {in, rec, out} или None).
+        x [B, T, n_in] — входные спайки. Цель — либо класс target [B] на последних window шагах (опыт авторов), либо
+        target [B, T] — класс на каждом шаге, −1 — шаг без цели (window тогда не используется).
+        Возвращает (логиты [B, window, n_out] либо [B, T, n_out], спайки [B, T, n_rec], градиенты {in, rec, out} или None).
+        Кросс-энтропия — среднее по всем шагам с целью (как у авторов — среднее окна).
         """
 
         Bn, T, _ = x.shape
+        per_step = target is not None and target.dim() == 2
+        if per_step:
+            n_lab = max(int((target >= 0).sum()), 1)
+            lab_t = (target >= 0).any(0).tolist()                              # шаги с целью — без синхронизации в цикле
+        else:
+            n_lab = Bn * window
         dev, nr = self.dev, self.n_rec
         w_in, w_rec, w_out = self.w_in, self.w_rec_eff(), self.w_out
         v = torch.zeros(Bn, nr, device=dev)
@@ -87,7 +95,7 @@ class EpropALIF:
             fz = self.kappa * fz + (1 - self.kappa) * z
             spikes.append(z)
             lo = None
-            if t >= T - window:
+            if per_step or t >= T - window:
                 lo = fz @ w_out
                 logits.append(lo)
             if learn:
@@ -106,9 +114,12 @@ class EpropALIF:
                 eb_rec = self.kappa * eb_rec + (1 - self.kappa) * e_rec
                 se_in += e_in
                 se_rec += e_rec
-                if lo is not None:
-                    # Сигнал обучения: dE/dz̄ = (softmax − цель) · Bᵀ / (B · window) — кросс-энтропия, среднее окна.
-                    err = (torch.softmax(lo, -1) - torch.nn.functional.one_hot(target, self.n_out).float()) / (Bn * window)
+                tg = target[:, t] if per_step else target
+                if lo is not None and (not per_step or lab_t[t]):
+                    # Сигнал обучения: dE/dz̄ = (softmax − цель) · Bᵀ / n_lab — кросс-энтропия, среднее шагов с целью:
+                    # «ожидал − пришло» у выхода.
+                    has = (tg >= 0).float()[:, None]
+                    err = (torch.softmax(lo, -1) - torch.nn.functional.one_hot(tg.clamp(min=0), self.n_out).float()) * has / n_lab
                     L = err @ (self.B if self.B is not None else w_out).T
                     g_in += torch.einsum("bj,bij->ij", L, eb_in)
                     g_rec += torch.einsum("bj,bij->ij", L, eb_rec)
@@ -124,6 +135,87 @@ class EpropALIF:
             g_rec += torch.einsum("j,bij->ij", Lreg, se_rec)
             grads = {"in": g_in, "rec": g_rec, "out": g_out}
         return torch.stack(logits, 1), z_all, grads
+
+
+    def run_sum(self, x: torch.Tensor, target: torch.Tensor, reg_f0: float = 0.01, reg_c: float = 1.0,
+                learn: bool = True, chunk: int = 128):
+        """
+        То же, что run с целью по шагам [B, T], но градиент собран после прогона — ТОЧНО тот же (сверка
+        tools/eprop_words.py check=1): веса меняются только в конце пачки, поэтому Σ_t L(t)·ē(t) = Σ_s e(s)·W(s), где
+        W(s) = (1−κ) Σ_{t≥s} κ^{t−s} L(t) + L_reg — обратный фильтр сигнала обучения; e(s) = ψ(s)(ε^v(s) − β ε^a(s)), а
+        Σ_s W ψ β ε^a — через обратную рекурсию R(r) = M(r+1) + (ρ − βψ(r+1)) R(r+1), M = ψW. Итог — одно умножение
+        матриц ε^vᵀ · G вместо следов пре × пост на каждом шаге (у 1631 входа — ×20 по памяти).
+        Возвращает (логиты [B, T, n_out], спайки [B, T, n_rec], градиенты или None).
+        """
+
+        Bn, T, _ = x.shape
+        dev, nr = self.dev, self.n_rec
+        w_rec, beta = self.w_rec_eff(), self.beta
+        I = x @ self.w_in                                                      # вход всех шагов разом
+        v = torch.zeros(Bn, nr, device=dev)
+        b = torch.zeros(Bn, nr, device=dev)
+        z = torch.zeros(Bn, nr, device=dev)
+        r = torch.zeros(Bn, nr, device=dev)
+        rc = torch.zeros(Bn, nr, device=dev)
+        zs = torch.empty(Bn, T, nr, device=dev)
+        psis = torch.empty(Bn, T, nr, device=dev)
+        for t in range(T):
+            z_prev = z
+            b = self.rho * b + z_prev
+            v = self.alpha * v + I[:, t] + z_prev @ w_rec - z_prev * self.thr
+            vs = (v - (self.thr + beta * b)) / self.thr
+            z = ((vs > 0) & ~(r > 0)).float()
+            r = (r + self.n_ref * z - 1).clamp(0, self.n_ref)
+            zs[:, t] = z
+            if learn:
+                rc = torch.where(z_prev > 0, torch.full_like(rc, self.n_ref - 1), (rc - 1).clamp(min=0))
+                psis[:, t] = self.damp / self.thr * (1 - vs.abs()).clamp(min=0) * (rc <= 0).float()
+        # fz(t) = κ fz(t−1) + (1−κ) z(t) — фильтр по времени разом (рекурсия по кускам — дешёвая, [B, nr]).
+        fz = torch.empty_like(zs)
+        f = torch.zeros(Bn, nr, device=dev)
+        for t in range(T):
+            f = self.kappa * f + (1 - self.kappa) * zs[:, t]
+            fz[:, t] = f
+        logits = fz @ self.w_out
+        if not learn:
+            return logits, zs, None
+        has = (target >= 0).float()[..., None]
+        n_lab = max(float(has.sum()), 1.0)
+        err = (torch.softmax(logits, -1) - torch.nn.functional.one_hot(target.clamp(min=0), self.n_out).float()) * has / n_lab
+        L = err @ (self.B if self.B is not None else self.w_out).T            # [B, T, nr]
+        av = zs.mean((0, 1))
+        Lreg = 2 * reg_c * (av - reg_f0) / (Bn * T)
+        W = torch.empty_like(L)
+        acc = torch.zeros(Bn, nr, device=dev)
+        for t in range(T - 1, -1, -1):
+            acc = self.kappa * acc + (1 - self.kappa) * L[:, t]
+            W[:, t] = acc
+        M = psis * (W + Lreg)
+        R = torch.zeros_like(M)
+        for t in range(T - 2, -1, -1):
+            R[:, t] = M[:, t + 1] + (self.rho - beta * psis[:, t + 1]) * R[:, t + 1]
+        G = M - beta * psis * R                                                # [B, T, nr]
+        # ε^v входов и рекурренции — фильтр α по времени; градиент — Σ_{b,t} ε^v ⊗ G кусками по времени.
+        g_in = torch.zeros(self.n_in, nr, device=dev)
+        g_rec = torch.zeros(nr, nr, device=dev)
+        ev_in = torch.zeros(Bn, self.n_in, device=dev)
+        ev_rec = torch.zeros(Bn, nr, device=dev)
+        z_prev = torch.zeros(Bn, nr, device=dev)
+        for t0 in range(0, T, chunk):
+            t1 = min(t0 + chunk, T)
+            E_in = torch.empty(Bn, t1 - t0, self.n_in, device=dev)
+            E_rec = torch.empty(Bn, t1 - t0, nr, device=dev)
+            for t in range(t0, t1):
+                ev_in = self.alpha * ev_in + x[:, t]
+                ev_rec = self.alpha * ev_rec + z_prev
+                E_in[:, t - t0] = ev_in
+                E_rec[:, t - t0] = ev_rec
+                z_prev = zs[:, t]
+            Gc = G[:, t0:t1].reshape(-1, nr)
+            g_in += E_in.reshape(-1, self.n_in).T @ Gc
+            g_rec += E_rec.reshape(-1, nr).T @ Gc
+        g_out = fz.reshape(-1, nr).T @ err.reshape(-1, self.n_out)
+        return logits, zs, {"in": g_in, "rec": g_rec.masked_fill(self.diag, 0.0), "out": g_out}
 
 
 class Adam:

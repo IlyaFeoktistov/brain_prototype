@@ -62,7 +62,7 @@ def main() -> None:
                            for w in range(len(tiles))]) / (on / 1000.0)
         print(f"повтор {rep + 1}: своя плитка в слове {float(own.mean()):.1f} Гц (мин {float(own.min()):.1f}) "
               f"[{time.time() - t0:.0f} с]", flush=True)
-    out = f"runs/eprop_rec_s{mind.cfg.seed}.pt"
+    out = o.get("out", f"runs/eprop_rec_s{mind.cfg.seed}.pt")
     torch.save({"tiles": [len(t) for t in tiles], "words": words, "silence": silence, "dt_ms": dt,
                 "on_step": int(on / dt), "vocab": life.vocab, "base": base}, out)
     print(f"сохранено {out} [{time.time() - t0:.0f} с]", flush=True)

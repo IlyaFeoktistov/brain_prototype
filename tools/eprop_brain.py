@@ -73,6 +73,24 @@ def main() -> None:
 
     life._observe(100.0)
     b.record_take()
+    if o.get("live") == "1":
+        # Живой вход L4 во время фраз (как в опыте ниже) — для сравнения с записью и прогона стендом.
+        l4 = torch.cat(word_tiles(b, "L4"))
+        b.record_start(l4, 8000.0)
+        vocab_ = life.vocab + [f"w{i}" for i in range(len(life.vocab), len(l23))]
+        out = []
+        for rep in range(int(o.get("reps", 3))):
+            for p in PHRASES:
+                b.record_take()
+                life._observe(WordsLife.REST_MS)
+                for w in p.split():
+                    life._observe(WordsLife.ON_MS, vocab_.index(w))
+                    life._observe(WordsLife.OFF_MS - WordsLife.ON_MS)
+                out.append((p, b.record_take().cpu()))
+                life._observe(WordsLife.REST_MS)
+        torch.save(out, "runs/eprop_live_l4.pt")
+        print(f"записано {len(out)} фраз → runs/eprop_live_l4.pt [{time.time() - t0:.0f} с]", flush=True)
+        return
     if o.get("check") == "1":
         # Сверка зоны в мозге со стендом: вход L4 и спайки зоны пишутся с нулевого состояния зоны, запись входа
         # прогоняется сетью стенда (EpropALIF.run_sum) — спайки должны совпасть.
@@ -129,10 +147,13 @@ def main() -> None:
                 for i, w in enumerate(p):
                     b.record_take()
                     life._observe(on, w)
-                    life._observe(off)
+                    life._observe(off - WIN)
+                    zone.expect_sum.zero_()
+                    zone.expect_n.zero_()
+                    life._observe(WIN)                    # окно: среднее выхода за WIN мс до следующего слова, как на стенде
                     seg = b.record_take()
                     nxt = p[i + 1] if i + 1 < len(p) else n_w
-                    pred = int(zone.expect.argmax())
+                    pred = int((zone.expect_sum / zone.expect_n.clamp(min=1)).argmax())
                     ok.append(pred == nxt)
                     row.append(names[pred])
                     if nxt < n_w:

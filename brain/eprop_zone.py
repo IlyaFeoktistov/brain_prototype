@@ -53,6 +53,8 @@ class EpropZone:
         self.acc = torch.zeros(n_in, device=dev)
         self.tick = torch.zeros((), dtype=torch.long, device=dev)
         self.expect = torch.zeros(n_out, device=dev)                            # для отчёта: выход сети
+        self.expect_sum = torch.zeros(n_out, device=dev)                        # для отчёта: сумма выхода по шагам сети
+        self.expect_n = torch.zeros((), device=dev)
         self.v = torch.full((n_cells,), -70.0, device=dev)
         self.fired = torch.zeros(n_cells, dtype=torch.bool, device=dev)
         self.learning = False
@@ -79,6 +81,8 @@ class EpropZone:
             cur.copy_(torch.where(do, new, cur))
         self.acc.mul_((~do).float())
         self.expect.copy_(self.fz @ net.w_out)
+        self.expect_sum += self.expect * do
+        self.expect_n += do.float()
         self.fired[:self.n].copy_((z > 0) & do)
         # Мембрана для показа (мВ): порог сети → −50, покой → −70.
         self.v[:self.n].copy_(-70.0 + 20.0 * self.v_state / (net.thr + net.beta * self.b))

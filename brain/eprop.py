@@ -151,7 +151,8 @@ class EpropALIF:
         Bn, T, _ = x.shape
         dev, nr = self.dev, self.n_rec
         w_rec, beta = self.w_rec_eff(), self.beta
-        I = x @ self.w_in                                                      # вход всех шагов разом
+        # Вход всех шагов — кусками по времени (x может быть uint8: пачка 32 × 5.7 с × 1631 во float32 — 1.2 ГБ).
+        I = torch.cat([x[:, t0:t0 + chunk].float() @ self.w_in for t0 in range(0, T, chunk)], 1)
         v = torch.zeros(Bn, nr, device=dev)
         b = torch.zeros(Bn, nr, device=dev)
         z = torch.zeros(Bn, nr, device=dev)
@@ -206,7 +207,7 @@ class EpropALIF:
             E_in = torch.empty(Bn, t1 - t0, self.n_in, device=dev)
             E_rec = torch.empty(Bn, t1 - t0, nr, device=dev)
             for t in range(t0, t1):
-                ev_in = self.alpha * ev_in + x[:, t]
+                ev_in = self.alpha * ev_in + x[:, t].float()
                 ev_rec = self.alpha * ev_rec + z_prev
                 E_in[:, t - t0] = ev_in
                 E_rec[:, t - t0] = ev_rec

@@ -164,6 +164,8 @@ DG_CIRCUIT = "hippocampus/dg_chavlis.json"
 CA3_ECKER_CIRCUIT = "hippocampus/ca3_ecker.json"
 # Память последовательностей слов Bouhadjar et al. 2022 (brain/seq_zone.py; cfg.seq_memory): 32 × (150 E + 1 I).
 SEQ_CIRCUIT = "memory/seq_bouhadjar.json"
+# Кора слов e-prop Bellec et al. 2020 (brain/eprop_zone.py; cfg.eprop_cortex): 200 ALIF, предсказывает следующее слово.
+EPROP_CIRCUIT = "cortex/eprop_bellec.json"
 # Периринальная кора Samarth 2017 (brain/prc_samarth.py; cfg.prc_zone).
 PRC_CIRCUIT = "cortex/prc_samarth.json"
 # Память пар — упрощение (brain/lkd_memory.py; cfg.pair_memory).
@@ -265,6 +267,9 @@ def areas(cfg) -> list[AreaSpec]:
         # cfg.seq_memory: память последовательностей слов Bouhadjar et al. 2022 (brain/seq_zone.py) — порядок слов.
         *([AreaSpec("seq", "память последовательностей слов (Bouhadjar 2022)", cells=4800, circuit=SEQ_CIRCUIT,
                     local_inhibitory=_circuit_inhibitory(SEQ_CIRCUIT))] if getattr(cfg, "seq_memory", False) else []),
+        # cfg.eprop_cortex: кора слов e-prop (Bellec 2020, brain/eprop_zone.py) — ожидание следующего слова.
+        *([AreaSpec("eprop", "кора слов e-prop (Bellec 2020)", cells=200, circuit=EPROP_CIRCUIT,
+                    local_inhibitory=0.0)] if getattr(cfg, "eprop_cortex", False) else []),
         _nucleus("ca1", "CA1 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca1"]),
         # ---- зрение и рука (колонки) ----
         # V1 — простые клетки L4 (вход сетчатки) и сложные L2/3 (Hubel &

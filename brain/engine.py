@@ -3184,6 +3184,13 @@ class SpikingBrain:
 
                 c = SeqZone(area, self.cfg.dt_ms, self.device, self.generator, word_tiles(self, "L4"),
                             word_tiles(self, "L23"), self.decay_m, self.cfg.seed)
+            elif net.get("model") == "eprop":
+                # Кора слов e-prop (brain/eprop_zone.py): вход — плитки L4, выход — ожидание в L2/3 плиток.
+                from brain.eprop_zone import EpropZone
+                from brain.lkd_memory import word_tiles
+
+                c = EpropZone(area, self.cfg.dt_ms, self.device, word_tiles(self, "L4"), word_tiles(self, "L23"),
+                              self.decay_m.numel(), self.cfg.eprop_weights, self.cfg.eprop_out_mv)
             elif net.get("model") == "lkd2014":
                 # Память пар — упрощение (brain/lkd_memory.py, ISSUES 61): вход — клетки L4 плиток слов, выход — L2/3.
                 from brain.lkd_memory import LKDZone, word_tiles

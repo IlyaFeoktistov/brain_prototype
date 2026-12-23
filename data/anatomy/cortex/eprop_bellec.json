@@ -1,0 +1,12 @@
+{
+  "model": "eprop",
+  "paper": "Bellec et al. 2020, Nat Commun 11:3625, https://doi.org/10.1038/s41467-020-17236-y",
+  "source": "github.com/IGITUGraz/eligibility_propagation (efd02e6), EligALIF; перенос brain/eprop.py",
+  "note": "кора слов e-prop (cfg.eprop_cortex) — brain/eprop_zone.py, docs/transfer/EPROP_TRANSFER.md; 100 обычных + 100 адаптивных ALIF",
+  "principal": "E",
+  "groups": {
+    "E": {
+      "cells": 200
+    }
+  }
+}

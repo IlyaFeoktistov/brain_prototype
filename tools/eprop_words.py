@@ -93,45 +93,67 @@ def mix(rng, segs, reps, jitter):
     return out
 
 
-def batch(rng, phrases, words, silence, reps, n_word, B, dev, jitter=0, rates=None, own=None, gain=None, real_frac=0.0):
-    """Пачка фраз: тишина LEAD мс, затем слова (сегмент записи: звучит 200 мс, пауза 400 мс); цель — следующее слово."""
+def batch(rng, phrases, words, silence, reps, n_word, B, dev, jitter=0, rates=None, own=None, gain=None, real_frac=0.0,
+          label_silence=False, n_phr=1, gap=(300, 1500), last=None):
+    """
+    Пачка: тишина LEAD мс, затем n_phr фраз подряд с паузами gap мс (случайно) — кора живёт непрерывно, как зона в
+    мозге: адаптация ALIF (τ 2 с) несёт след прошлой фразы через паузу (23.12: с нулевого состояния на стенде 0.93,
+    в мозге 0.57). Слово — сегмент записи (звучит 200 мс, пауза 400 мс); цель — следующее слово в последние WIN мс
+    паузы. Последняя фраза пачки — из phrases (по кругу), прежние — случайные. Возвращает x, y, виды последней фразы,
+    начала последней фразы (шаг).
+    """
 
     seg = next(iter(words.values()))[0].shape[0]
     L = max(len(p) for p in phrases)
-    T = LEAD + L * seg
+    T = LEAD + n_phr * L * seg + (n_phr - 1) * gap[1]
     x = torch.zeros(B, T, silence.shape[1])
     y = torch.full((B, T), -1, dtype=torch.long)
-    kinds = rng.randint(len(phrases), size=B)
+    kinds = rng.randint(len(phrases), size=B) if last is None else np.full(B, last)
+    starts = []
+    if silence.shape[0] <= T:                                           # короткая запись тишины — по кругу
+        silence = silence.repeat(T // silence.shape[0] + 2, 1)
     for b, k in enumerate(kinds):
-        if silence.shape[0] <= T:                                       # короткая запись тишины — по кругу
-            silence = silence.repeat(T // silence.shape[0] + 2, 1)
         s0 = rng.randint(silence.shape[0] - T)
-        x[b] = silence[s0:s0 + T]                                       # фон тишины и хвост после фразы
-        for i, w in enumerate(phrases[k]):
-            t0 = LEAD + i * seg
-            use_rs = rates is not None and (real_frac == 0 or rng.rand() >= real_frac)
-            x[b, t0:t0 + seg] = (resample(rng, rates[w][rng.randint(len(rates[w]))], own, gain) if use_rs
-                                 else mix(rng, words[w], reps, jitter))
-            nxt = phrases[k][i + 1] if i + 1 < len(phrases[k]) else n_word   # n_word — «тишина»
-            y[b, t0 + seg - WIN:t0 + seg] = nxt
-    return x.to(dev), y.to(dev), kinds
+        x[b] = silence[s0:s0 + T]                                       # фон тишины, паузы и хвост
+        t = LEAD
+        seq = [int(rng.randint(len(phrases))) for _ in range(n_phr - 1)] + [int(k)]
+        for j, kk in enumerate(seq):
+            if label_silence:
+                # Тишина перед фразой — цель «тишина» в окне WIN, как у прочих окон: иначе в покое кора «ждёт» слово
+                # (23.12, зерно 2: логит слова в тишине до 3.0 при 3.8 у верного ожидания). Вся тишина целью
+                # перетягивает учёбу: 0.43 — всегда «тишина» (23.12).
+                y[b, t - WIN:t] = n_word
+            if j == len(seq) - 1:
+                starts.append(t)
+            for i, w in enumerate(phrases[kk]):
+                t0 = t + i * seg
+                use_rs = rates is not None and (real_frac == 0 or rng.rand() >= real_frac)
+                x[b, t0:t0 + seg] = (resample(rng, rates[w][rng.randint(len(rates[w]))], own, gain) if use_rs
+                                     else mix(rng, words[w], reps, jitter))
+                nxt = phrases[kk][i + 1] if i + 1 < len(phrases[kk]) else n_word   # n_word — «тишина»
+                y[b, t0 + seg - WIN:t0 + seg] = nxt
+            t += len(phrases[kk]) * seg + (rng.randint(gap[0], gap[1] + 1) if j < len(seq) - 1 else 0)
+    return x.to(dev), y.to(dev), kinds, starts
 
 
-def exam(net, phrases, names, words, silence, rep, n_word, dev, rng, n=8, rates=None, own=None, gain=None):
-    """По каждой фразе n проб на проверочном повторе: доля окон, где ожидание (argmax среднего выхода) = следующее слово."""
+def exam(net, phrases, names, words, silence, rep, n_word, dev, rng, n=8, rates=None, own=None, gain=None, n_phr=1):
+    """По каждой фразе n проб (перед ней n_phr − 1 случайных фраз): доля окон, где ожидание = следующее слово."""
 
     rows, ok_all = [], []
+    seg = next(iter(words.values()))[0].shape[0]
     for k, p in enumerate(phrases):
-        xs, ys, _ = zip(*[batch(rng, [p], words, silence, [rep], n_word, 1, dev, rates=rates, own=own, gain=gain)
-                          for _ in range(n)])
-        x, y = torch.cat(xs), torch.cat(ys)
+        got = [batch(rng, phrases, words, silence, [rep], n_word, 1, dev, rates=rates, own=own, gain=gain,
+                     n_phr=n_phr, last=k) for _ in range(n)]
+        x, y = torch.cat([g[0] for g in got]), torch.cat([g[1] for g in got])
+        st = [g[3][0] for g in got]
         lo, _, _ = net.run_sum(x, y, learn=False)
         ok, preds = [], []
-        seg = next(iter(words.values()))[0].shape[0]
         for i in range(len(p)):
-            a, e = LEAD + i * seg + seg - WIN, LEAD + i * seg + seg
-            pred = lo[:, a:e].mean(1).argmax(-1)
-            ok.append(float((pred == y[:, e - 1]).float().mean()))
+            idx = torch.tensor([s0 + i * seg + seg for s0 in st])
+            win = torch.stack([lo[j, e - WIN:e].mean(0) for j, e in enumerate(idx.tolist())])
+            pred = win.argmax(-1)
+            tgt = y[torch.arange(len(st)), idx - 1]
+            ok.append(float((pred == tgt).float().mean()))
             preds.append(names[int(pred.mode().values)])
         ok_all += ok
         rows.append(" ".join(names[w] for w in p) + ": " + " ".join(f"{v:.2f}" for v in ok)
@@ -152,6 +174,7 @@ def main() -> None:
     train = list(range(max(n_reps - 1, 1)))
     test = n_reps - 1
     names = vocab + ["тишина"]
+    n_phr = int(o.get("stream", 2))              # фраз в пробе подряд (кора живёт непрерывно, как в мозге)
     data = o.get("data", "tile_rep")
     if data == "poisson":                         # сглаженный ход плитки, средний по учебным повторам (бины 5 мс)
         rates = {w: [psth(segs, train, own)] for w, segs in words.items()}
@@ -181,13 +204,14 @@ def main() -> None:
     if "eval" in o:                              # проверка сохранённой коры: n проб на фразу на проверочном повторе
         d = torch.load(o["eval"])
         net.w_in, net.w_rec, net.w_out, net.B = (d[k].to(dev) for k in ("w_in", "w_rec", "w_out", "B"))
-        acc, rows = exam(net, phrases, names, words, silence, test, n_word, dev, rng_exam, n=int(o.get("n", 32)))
+        acc, rows = exam(net, phrases, names, words, silence, test, n_word, dev, rng_exam, n=int(o.get("n", 32)),
+                         n_phr=n_phr)
         print(f"{o['eval']} (повтор учёбы {d.get('iter', '?')}): ожидание верно {acc:.2f} на повторе {test}")
         for r in rows:
             print("   " + r)
         return
     if o.get("check") == "1":                     # градиент после прогона = онлайн-e-prop (brain/eprop.py run)
-        x, y, _ = batch(rng, phrases, words, silence, train, n_word, 3, dev)
+        x, y, _, _ = batch(rng, phrases, words, silence, train, n_word, 3, dev)
         _, z1, g1 = net.run(x, 0, y)
         _, z2, g2 = net.run_sum(x, y)
         print(f"спайки совпали: {bool((z1 == z2).all())}, частота {float(z1.mean()) * 1000:.1f} Гц")
@@ -199,9 +223,9 @@ def main() -> None:
     ce_hist = []
     for it in range(int(o.get("iters", 1000)) + 1):
         if it % 25 == 0:
-            acc, rows = exam(net, phrases, names, words, silence, test, n_word, dev, rng_exam)
-            acc_tr, _ = exam(net, phrases, names, words, silence, train[0], n_word, dev, rng_exam, n=4)
-            acc_rs = (exam(net, phrases, names, words, silence, train[0], n_word, dev, rng_exam, n=4, rates=rates, own=own,
+            acc, rows = exam(net, phrases, names, words, silence, test, n_word, dev, rng_exam, n_phr=n_phr)
+            acc_tr, _ = exam(net, phrases, names, words, silence, train[0], n_word, dev, rng_exam, n=4, n_phr=n_phr)
+            acc_rs = (exam(net, phrases, names, words, silence, train[0], n_word, dev, rng_exam, n=4, rates=rates, own=own, n_phr=n_phr,
                            gain=gain)[0] if rates is not None else float("nan"))
             print(f"повтор {it}: ожидание верно {acc:.2f} (на учебной записи {acc_tr:.2f}, на пересборке {acc_rs:.2f}) "
                   f"[{time.time() - t0:.0f} с]", flush=True)
@@ -215,8 +239,9 @@ def main() -> None:
                 for r in rows:
                     print("   " + r, flush=True)
                 break
-        x, y, _ = batch(rng, phrases, words, silence, train, n_word, B, dev, jitter=int(o.get("jitter", 5)),
-                         rates=rates, own=own, gain=gain, real_frac=float(o.get("real", 0.5)))
+        x, y, _, _ = batch(rng, phrases, words, silence, train, n_word, B, dev, jitter=int(o.get("jitter", 5)), n_phr=n_phr,
+                         rates=rates, own=own, gain=gain, real_frac=float(o.get("real", 0.5)),
+                         label_silence=o.get("silence", "1") == "1")
         lo, z, g = net.run_sum(x, y)
         m = y >= 0
         ce = float(torch.nn.functional.cross_entropy(lo[m], y[m]))

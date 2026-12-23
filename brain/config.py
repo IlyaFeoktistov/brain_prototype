@@ -1433,6 +1433,12 @@ class BrainConfig:
     ec3_hold: bool = False
     # Память последовательностей слов Bouhadjar et al. 2022 (зона «seq», brain/seq_zone.py) — порядок слов.
     seq_memory: bool = False
+    # Кора слов e-prop (Bellec et al. 2020; зона «eprop», brain/eprop_zone.py): ожидание следующего слова → L2/3 его
+    # плитки. Веса — из учёбы по записи входа этого мозга (tools/eprop_words.py), в мозге пока не учится.
+    eprop_cortex: bool = False
+    eprop_weights: str = "runs/eprop_words_s2_sil.pt"
+    # мВ на единицу выхода считывателя [подобрать на ходу]: верное ожидание ~3.8 → ~4 мВ к L2/3 плитки.
+    eprop_out_mv: float = 1.0
     # CA3 Ecker: саморегуляция частоты острых волн (Norimoto 2018) вместо нормировки входа клетки 144 нС.
     swr_depression: bool = False
     # Множитель STDP PC → PC CA3 при памяти пар на CA3 (A₊ и A₋ авторов разом) — УПРОЩЕНИЕ (ISSUES 61): у авторов

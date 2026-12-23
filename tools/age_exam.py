@@ -7,7 +7,7 @@
 веха «с одного раза» учит копию в памяти (файл мозга не меняется).
 
     PYTHONPATH=. .venv/bin/python tools/age_exam.py brain=чат-по-очереди.pt [pairs=кошка:мяукает,собака:лает]
-        [new=рыба:плывёт] [asks=2]
+        [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop]
 """
 
 from __future__ import annotations
@@ -25,7 +25,14 @@ def answer(life: WordsLife, word: str) -> list[str]:
 
 
 def main(o: dict) -> None:
-    mind = Mind.load(o.get("brain", "чат-по-очереди.pt"))
+    if "eprop" in o:
+        # Кора слов e-prop (tools/eprop_brain.py) поверх того же мозга: ожидание следующего слова → L2/3 плиток.
+        sys.path.insert(0, "tools")
+        from eprop_brain import eprop_configure
+
+        mind = Mind.load_extended(o.get("brain", "чат-по-очереди.pt"), eprop_configure({"weights": o["eprop"]}))
+    else:
+        mind = Mind.load(o.get("brain", "чат-по-очереди.pt"))
     mind.cfg.autosave = False
     life = WordsLife(mind)
     pairs = [tuple(p.split(":")) for p in o.get("pairs", "кошка:мяукает,собака:лает").split(",")]

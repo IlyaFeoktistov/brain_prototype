@@ -137,6 +137,41 @@ def batch(rng, phrases, words, silence, reps, n_word, B, dev, jitter=0, rates=No
     return x.to(dev), y.to(dev), kinds, starts
 
 
+def live_windows(y):
+    """Окна с целью в метках потока [T]: (конец, цель) — по сплошным отрезкам одной метки."""
+
+    yy = y.tolist()
+    out, t = [], 0
+    while t < len(yy):
+        if yy[t] < 0:
+            t += 1
+            continue
+        e = t
+        while e < len(yy) and yy[e] == yy[t]:
+            e += 1
+        out.append((e, yy[t]))
+        t = e
+    return out
+
+
+def live_exam(net, streams, dev):
+    """
+    Живые потоки из мозга (tools/eprop_brain.py keep=) подряд без сброса, как живёт зона в мозге: прогон дважды,
+    счёт по второму (состояние прогрето). Возвращает (доля верных окон со словом, их число, доля верных окон «тишина»).
+    """
+
+    xs = torch.cat([x for x, _ in streams]).to(dev)
+    x = torch.cat([xs, xs])[None]
+    lo, _, _ = net.run_sum(x, torch.full((1, x.shape[1]), -1, device=dev), learn=False)
+    t, nw = len(xs), net.n_out - 1
+    word, sil = [], []
+    for xi, y in streams:
+        for e, c in live_windows(y):
+            (sil if c == nw else word).append(int(lo[0, t + e - WIN:t + e].mean(0).argmax()) == c)
+        t += len(xi)
+    return float(np.mean(word)), len(word), float(np.mean(sil))
+
+
 def exam(net, phrases, names, words, silence, rep, n_word, dev, rng, n=8, rates=None, own=None, gain=None, n_phr=1):
     """По каждой фразе n проб (перед ней n_phr − 1 случайных фраз): доля окон, где ожидание = следующее слово.
     Все пробы — одной пачкой (один прогон сети)."""
@@ -204,6 +239,15 @@ def main() -> None:
     # Начальный масштаб входа: у авторов 40 входов по 40 Гц, здесь 1631 клетка L4 по 1.4 Гц (тишина) — веса 1/√n_in
     # сеть не будят (0 Гц); ×2.5 даёт ~10 Гц покоя = цель регуляризации частоты авторов (замер 23.12: ×2 → 5, ×3 → 18 Гц).
     net.w_in *= float(o.get("in_scale", 2.5))
+    live_tr, live_te = [], []
+    if "live_train" in o:
+        # Живые потоки мозга (вход L4 при включённой зоне — с петлёй «ожидание → L2/3 → L4»): часть пачки учёбы, последние
+        # live_hold — проверка. Запись L4 одиночных слов не знает, как живой мозг отвечает на слово в потоке
+        # (23.12: стенд 0.96, живой вход 0.86/0.71, в мозге 0.71/0.86).
+        ls = torch.load(o["live_train"])
+        hold = int(o.get("live_hold", 6))
+        live_tr, live_te = ls[:-hold], ls[-hold:]
+        print(f"живые потоки: учёба {len(live_tr)}, проверка {len(live_te)}", flush=True)
     if "init" in o:                              # продолжение учёбы с сохранённой коры (Adam — заново)
         d = torch.load(o["init"])
         net.w_in, net.w_rec, net.w_out, net.B = (d[k].to(dev).clone() for k in ("w_in", "w_rec", "w_out", "B"))
@@ -247,14 +291,17 @@ def main() -> None:
     print(f"вход {silence.shape[1]} клеток L4, повторов записи {n_reps} (учёба {train}, проверка {test}), "
           f"сеть {nr} ALIF, {dev}", flush=True)
     ce_hist = []
+    carry_state = None
     for it in range(int(o.get("iters", 1000)) + 1):
         if it % int(o.get("exam_every", 50)) == 0:
             acc, rows = exam(net, phrases, names, words, silence, test, n_word, dev, rng_exam, n_phr=n_phr)
             acc_tr, _ = exam(net, phrases, names, words, silence, train[0], n_word, dev, rng_exam, n=4, n_phr=n_phr)
             acc_rs = (exam(net, phrases, names, words, silence, train[0], n_word, dev, rng_exam, n=4, rates=rates, own=own, n_phr=n_phr,
                            gain=gain)[0] if rates is not None else float("nan"))
-            print(f"повтор {it}: ожидание верно {acc:.2f} (на учебной записи {acc_tr:.2f}, на пересборке {acc_rs:.2f}) "
-                  f"[{time.time() - t0:.0f} с]", flush=True)
+            lv = (" живые подряд: слова {:.2f} ({} окон), тишина {:.2f}; учебные слова {:.2f}".format(
+                *live_exam(net, live_te, dev), live_exam(net, live_tr, dev)[0]) if live_te else "")
+            print(f"повтор {it}: ожидание верно {acc:.2f} (на учебной записи {acc_tr:.2f}, на пересборке {acc_rs:.2f})"
+                  f"{lv} [{time.time() - t0:.0f} с]", flush=True)
             if it % 100 == 0:
                 torch.save({"w_in": net.w_in, "w_rec": net.w_rec, "w_out": net.w_out, "B": net.B, "phrases": PHRASES,
                             "iter": it}, f"runs/eprop_words_s{seed}{o.get('tag', '')}.pt")
@@ -268,7 +315,20 @@ def main() -> None:
         x, y, _, _ = batch(rng, phrases, words, silence, train, n_word, B, dev, jitter=int(o.get("jitter", 5)), n_phr=n_phr,
                          rates=rates, own=own, gain=gain, real_frac=float(o.get("real", 0.5)),
                          label_silence=o.get("silence", "1") == "1")
-        lo, z, g = net.run_sum(x, y)
+        if live_tr:
+            # Доля пачки — живые потоки (целиком, со своими метками; длина ≤ потока стенда, хвост — тишина без цели).
+            k = int(round(B * float(o.get("live_frac", 0.25))))
+            for j, i in enumerate(rng.randint(len(live_tr), size=k)):
+                xi, yi = live_tr[i]
+                n = min(len(xi), x.shape[1])
+                x[j], y[j] = 0, -1
+                x[j, :n], y[j, :n] = xi[:n].to(dev), yi[:n].to(dev)
+        # carry=1: каждое место пачки — непрерывная жизнь коры (состояние переходит из пачки в пачку), как зона в
+        # мозге. С нуля (23.12): живые потоки с нулевого состояния — слова 0.94, те же подряд — 0.65 (адаптация τ 2 с
+        # копится, сеть 15–17 Гц против 10 Гц цели).
+        lo, z, g = net.run_sum(x, y, state=carry_state)
+        if o.get("carry", "0") == "1":
+            carry_state = net.last_state
         m = y >= 0
         ce = float(torch.nn.functional.cross_entropy(lo[m], y[m]))
         ce_hist.append(ce)

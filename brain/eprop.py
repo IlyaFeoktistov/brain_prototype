@@ -138,13 +138,15 @@ class EpropALIF:
 
 
     def run_sum(self, x: torch.Tensor, target: torch.Tensor, reg_f0: float = 0.01, reg_c: float = 1.0,
-                learn: bool = True, chunk: int = 128):
+                learn: bool = True, chunk: int = 128, state: dict | None = None):
         """
         То же, что run с целью по шагам [B, T], но градиент собран после прогона — ТОЧНО тот же (сверка
         tools/eprop_words.py check=1): веса меняются только в конце пачки, поэтому Σ_t L(t)·ē(t) = Σ_s e(s)·W(s), где
         W(s) = (1−κ) Σ_{t≥s} κ^{t−s} L(t) + L_reg — обратный фильтр сигнала обучения; e(s) = ψ(s)(ε^v(s) − β ε^a(s)), а
         Σ_s W ψ β ε^a — через обратную рекурсию R(r) = M(r+1) + (ρ − βψ(r+1)) R(r+1), M = ψW. Итог — одно умножение
         матриц ε^vᵀ · G вместо следов пре × пост на каждом шаге (у 1631 входа — ×20 по памяти).
+        state — состояние сети на начало (v, b, z, r, rc, fz из прошлого вызова: кора живёт непрерывно, как зона в
+        мозге); конечное — в self.last_state. Следы пригодности с прошлого вызова не переносятся (усечение по времени).
         Возвращает (логиты [B, T, n_out], спайки [B, T, n_rec], градиенты или None).
         """
 
@@ -153,11 +155,9 @@ class EpropALIF:
         w_rec, beta = self.w_rec_eff(), self.beta
         # Вход всех шагов — кусками по времени (x может быть uint8: пачка 32 × 5.7 с × 1631 во float32 — 1.2 ГБ).
         I = torch.cat([x[:, t0:t0 + chunk].float() @ self.w_in for t0 in range(0, T, chunk)], 1)
-        v = torch.zeros(Bn, nr, device=dev)
-        b = torch.zeros(Bn, nr, device=dev)
-        z = torch.zeros(Bn, nr, device=dev)
-        r = torch.zeros(Bn, nr, device=dev)
-        rc = torch.zeros(Bn, nr, device=dev)
+        st = state or {}
+        v, b, z, r, rc = (st[k].clone() if k in st else torch.zeros(Bn, nr, device=dev) for k in ("v", "b", "z", "r", "rc"))
+        z0 = z.clone()
         zs = torch.empty(Bn, T, nr, device=dev)
         psis = torch.empty(Bn, T, nr, device=dev)
         for t in range(T):
@@ -173,10 +173,11 @@ class EpropALIF:
                 psis[:, t] = self.damp / self.thr * (1 - vs.abs()).clamp(min=0) * (rc <= 0).float()
         # fz(t) = κ fz(t−1) + (1−κ) z(t) — фильтр по времени разом (рекурсия по кускам — дешёвая, [B, nr]).
         fz = torch.empty_like(zs)
-        f = torch.zeros(Bn, nr, device=dev)
+        f = st["fz"].clone() if "fz" in st else torch.zeros(Bn, nr, device=dev)
         for t in range(T):
             f = self.kappa * f + (1 - self.kappa) * zs[:, t]
             fz[:, t] = f
+        self.last_state = {"v": v, "b": b, "z": z, "r": r, "rc": rc, "fz": f}
         logits = fz @ self.w_out
         if not learn:
             return logits, zs, None
@@ -201,7 +202,7 @@ class EpropALIF:
         g_rec = torch.zeros(nr, nr, device=dev)
         ev_in = torch.zeros(Bn, self.n_in, device=dev)
         ev_rec = torch.zeros(Bn, nr, device=dev)
-        z_prev = torch.zeros(Bn, nr, device=dev)
+        z_prev = z0
         for t0 in range(0, T, chunk):
             t1 = min(t0 + chunk, T)
             E_in = torch.empty(Bn, t1 - t0, self.n_in, device=dev)

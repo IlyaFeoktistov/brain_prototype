@@ -9,6 +9,7 @@
 - тишина: частота L2/3 плиток в покое с выходом и без.
 
     PYTHONPATH=. .venv/bin/python tools/eprop_brain.py [base=runs/learned_s1_ec3swr.pt] [weights=...] [out_mv=1] [reps=3]
+        [learn=N lr=0.001 save=...] [keep=живые.pt measure=0]  — сначала N потоков доучивания в мозге (шаг 4б), потом замер
 """
 
 from __future__ import annotations
@@ -29,9 +30,8 @@ from eprop_words import PHRASES  # noqa: E402
 WIN = 200.0
 
 
-def main() -> None:
-    o = dict(a.split("=", 1) for a in sys.argv[1:])
-    t0 = time.time()
+def eprop_configure(o: dict):
+    """Правка конфига для Mind.load_extended: зона e-prop поверх обученного мозга (веса o['weights'])."""
 
     def configure(cfg):
         # Зона e-prop — 200 клеток вне колонок: бюджет коры (размер − ядра) не должен измениться, иначе прежние зоны
@@ -51,7 +51,14 @@ def main() -> None:
         cfg.eprop_weights = o.get("weights", cfg.eprop_weights)
         cfg.eprop_out_mv = float(o.get("out_mv", 1.0))
 
-    mind = Mind.load_extended(o.get("base", "runs/learned_s1_ec3swr.pt"), configure)
+    return configure
+
+
+def main() -> None:
+    o = dict(a.split("=", 1) for a in sys.argv[1:])
+    t0 = time.time()
+
+    mind = Mind.load_extended(o.get("base", "runs/learned_s1_ec3swr.pt"), eprop_configure(o))
     mind.cfg.autosave = False
     mind.cfg.self_hearing = False
     b = mind.brain
@@ -128,6 +135,63 @@ def main() -> None:
     names = vocab + ["тишина"]
     phrases = [[vocab.index(w) for w in p.split()] for p in PHRASES]
     rest, on, off = WordsLife.REST_MS, WordsLife.ON_MS, WordsLife.OFF_MS - WordsLife.ON_MS
+    if int(o.get("learn", 0)) > 0:
+        # Шаг 4б: доучивание зоны в живом мозге. Поток как на стенде (tools/eprop_words.py batch, stream=2): тишина
+        # LEAD, две случайные фразы с паузой 300–1500 мс; вход L4 пишется, после потока — шаг e-prop (EpropZone.learn_from).
+        from eprop_words import LEAD
+
+        rng = np.random.RandomState(int(o.get("seed", 1)))
+        l4 = torch.cat(word_tiles(b, "L4"))
+        lr = float(o.get("lr", 0.001))
+        seg = int(WordsLife.OFF_MS)
+        ces = []
+        keep = [] if "keep" in o else None                # живые потоки (вход L4, метки) — для учёбы стенда по записи
+        b.record_start(l4, 12000.0)                       # граф шага пересобирается один раз
+        for it in range(int(o["learn"])):
+            b.record_take()
+            y, t = [], 0
+
+            def lab(n, v=-1):
+                y.extend([v] * int(n))
+
+            life._observe(float(LEAD - WIN))
+            lab(LEAD - WIN)
+            for j in range(2):
+                p = phrases[rng.randint(len(phrases))]
+                if j:
+                    g = int(rng.randint(300, 1501))
+                    life._observe(float(g - WIN))
+                    lab(g - WIN)
+                life._observe(float(WIN))
+                lab(WIN, n_w)                             # окно перед фразой — цель «тишина», как label_silence
+                for i, w in enumerate(p):
+                    life._observe(on, w)
+                    life._observe(off - WIN)
+                    lab(seg - WIN)
+                    life._observe(WIN)
+                    lab(WIN, p[i + 1] if i + 1 < len(p) else n_w)
+            rec = b.record_take()
+            x = rec[: len(rec) // 2 * 2].view(-1, 2, rec.shape[-1]).amax(1)    # 0.5 мс → 1 мс, как запись стенда
+            yy = torch.tensor(y[: len(x)] + [-1] * max(0, len(x) - len(y)), dtype=torch.long)
+            if keep is not None:
+                keep.append((x.cpu(), yy))
+            if lr > 0:
+                ces.append(zone.learn_from(x, yy, lr))
+            else:
+                ces.append(float("nan"))
+            if it % 5 == 4:
+                print(f"доучивание {it + 1}: потеря {np.mean(ces[-5:]):.3f} [{time.time() - t0:.0f} с]", flush=True)
+        if keep is not None:
+            torch.save(keep, o["keep"])
+            print(f"записано {len(keep)} потоков → {o['keep']}", flush=True)
+            if o.get("measure", "1") == "0":
+                return
+        b.record_start(torch.cat(l23), 5000.0)
+        b.record_take()
+        if "save" in o:
+            n = zone.net
+            torch.save({"w_in": n.w_in, "w_rec": n.w_rec, "w_out": n.w_out, "B": n.B, "phrases": PHRASES,
+                        "iter": f"мозг +{o['learn']}"}, o["save"])
     win = int(WIN / dt)
     for mode in (["вкл", "выкл"] if out_mv > 0 else ["выкл"]):
         zone.out_mv.fill_(out_mv if mode == "вкл" else 0.0)
@@ -140,6 +204,7 @@ def main() -> None:
         print(f"[выход {mode}] тишина: L2/3 плиток {float(sil.mean()):.2f} Гц, самая частая {float(sil.max()):.2f}, "
               f"выход зоны макс {float(zone.expect[:n_w].max()):.2f} [{time.time() - t0:.0f} с]", flush=True)
         ok, ranks, gap, rows = [], [], [], []
+        ok_w, ok_s = [], []                               # окна со словом / «тишина» после последнего слова
         for rep in range(int(o.get("reps", 3))):
             for p in phrases:
                 life._observe(rest)
@@ -155,6 +220,7 @@ def main() -> None:
                     nxt = p[i + 1] if i + 1 < len(p) else n_w
                     pred = int((zone.expect_sum / zone.expect_n.clamp(min=1)).argmax())
                     ok.append(pred == nxt)
+                    (ok_w if nxt < n_w else ok_s).append(pred == nxt)
                     row.append(names[pred])
                     if nxt < n_w:
                         hz = tile_hz(seg[-win:])
@@ -163,7 +229,8 @@ def main() -> None:
                         gap.append(float(hz[nxt] - others.mean()))
                 rows.append(" ".join(names[w] for w in p) + " → ждёт: " + " ".join(row))
                 life._observe(rest)
-        print(f"[выход {mode}] ожидание зоны верно {np.mean(ok):.2f} ({len(ok)} окон); L2/3 ожидаемой плитки до "
+        print(f"[выход {mode}] ожидание зоны верно {np.mean(ok):.2f} ({len(ok)} окон: слова {np.mean(ok_w):.2f} из "
+              f"{len(ok_w)}, тишина {np.mean(ok_s):.2f}); L2/3 ожидаемой плитки до "
               f"звучания: первая среди плиток в {np.mean([r == 0 for r in ranks]):.2f}, выше прочих на "
               f"{np.mean(gap):+.2f} Гц (мин {min(gap):+.2f}) [{time.time() - t0:.0f} с]", flush=True)
         for r in rows[:len(phrases)]:

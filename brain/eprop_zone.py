@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import torch
 
-from brain.eprop import EpropALIF
+from brain.eprop import Adam, EpropALIF
 
 
 class EpropZone:
@@ -89,6 +89,26 @@ class EpropZone:
         self.drive_buf.zero_()
         self.drive_buf.index_add_(0, self.out_dst, self.out_mv * self.expect[self.out_word].clamp(min=0.0))
         return self.v, self.fired
+
+    def learn_from(self, x: torch.Tensor, y: torch.Tensor, lr: float) -> float:
+        """
+        Шаг 4б: доучивание в мозге. x [T, n_in] — живой вход L4 за прошедший поток (шаг 1 мс), y [T] — следующее слово
+        в окнах перед словами (−1 — без цели), как на стенде (tools/eprop_words.py batch). Градиент e-prop — тот же,
+        что онлайн (EpropALIF.run_sum, сверено до 3e-7), но собран, когда следующее слово уже прозвучало; веса
+        меняются на месте (граф шага видит новые). Сеть прогоняется с нулевого состояния, как пробы стенда.
+        УПРОЩЕНИЕ (флаг eprop_cortex): метки — из мира (какое слово звучало), заменить на: ошибку из L4 услышанного.
+        Возвращает потерю (кросс-энтропия по окнам с целью).
+        """
+
+        net = self.net
+        if not hasattr(self, "opt") or self.opt.lr != lr:
+            self.opt = Adam({"in": net.w_in, "rec": net.w_rec, "out": net.w_out}, lr=lr)
+        lo, _, g = net.run_sum(x[None].to(self.device), y[None].to(self.device))
+        m = y.to(self.device) >= 0
+        ce = float(torch.nn.functional.cross_entropy(lo[0][m], y.to(self.device)[m]))
+        self.opt.step(g)
+        self.w_rec.copy_(net.w_rec_eff())
+        return ce
 
     def drive(self) -> torch.Tensor:
         return self.drive_buf

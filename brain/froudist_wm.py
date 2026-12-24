@@ -69,7 +69,7 @@ class FroudistWM:
     """Пачка B независимых копий; популяции [E_1..E_K сома, E_1..E_K дендрит, PV, SST_1..K, VIP_1..K]."""
 
     def __init__(self, K: int = 2, B: int = 1, device: str = "cuda", dtype=torch.float32, seed: int = 0,
-                 params: dict | None = None):
+                 params: dict | None = None, cross_full: bool = False):
         p = dict(P, **(params or {}))
         self.p, self.K, self.B = p, K, B
         self.dev, self.dt_s = torch.device(device), p["dt"]
@@ -103,7 +103,10 @@ class FroudistWM:
         self.fef = t(fef)
 
         # Разбивка дальнего тока по целям для K популяций-источников (lr_targets авторов, обобщённые).
+        # cross_full: каждое чужое слово тормозит (SST) и подпитывает дендрит в полную силу пары авторов — соревнование
+        # слов как в паре; иначе вклад чужих делится на K − 1 (сумма входа как у авторов).
         cross = 1.0 / max(K - 1, 1)
+        cross_inh = 1.0 if cross_full else cross        # только торможение: SST_k от чужих E
         eye = torch.eye(K, dtype=dtype, device=self.dev)
         off = 1.0 - eye
         self.lr_dend = (p["lr_e_self_dend"] * eye + p["lr_e_cross_dend"] * cross * off) * LR_SCALE   # [src, dst]
@@ -127,7 +130,7 @@ class FroudistWM:
             for l in range(K):
                 if l != k:
                     J[E[l], E[k]] = p["g_e_cross"] * cross
-                    J[S[l], E[k]] = p["g_sst_e_cross"] * cross
+                    J[S[l], E[k]] = p["g_sst_e_cross"] * cross_inh
             J[PV, E[k]] = p["g_pv_e"] * pv_share
             J[S[k], E[k]] = p["g_sst_e_self"]
             J[V[k], E[k]] = p["g_vip_e"]

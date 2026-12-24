@@ -32,7 +32,10 @@ def main(o: dict) -> None:
     if o.get("queue") == "1":
         from brain.speech_queue import attach
 
-        attach(mind.brain, recall=o.get("recall") == "1")  # очередь речи GODIVA (cfg.speech_queue[_recall])
+        attach(mind.brain, recall=o.get("recall") == "1", wm=o.get("wm") == "1")  # очередь речи GODIVA
+        if o.get("turn") == "0":
+            mind.brain.circuits["bg_pfc"].queue.TURN_THR = -1e9      # абляция ворот хода
+            mind.brain.recompile()
     b = mind.brain
     life = WordsLife(mind)
     mouth = life.murmur.mouth
@@ -65,6 +68,7 @@ def main(o: dict) -> None:
         if q is not None:
             trace[-1]["qp"], trace[-1]["qc"] = q.p.tolist(), q.c.tolist()
             trace[-1]["hip"] = (q.mem_hz.tolist() + [0.0] * n_ch)[:n_ch] if q.mem_cells is not None else [0.0] * n_ch
+            trace[-1]["gate"] = [float(q._turn_gate())] * n_ch
         pop_tr.append({q: float(rates[i].mean()) for q, i in pops.items()})
         pop_tr[-1]["d1"] = [float(rates[i].mean()) for i in d1_idx]
 
@@ -118,6 +122,11 @@ def main(o: dict) -> None:
     for _ in range(int(o.get("asks", 1))):
         for x, y in pairs:
             for a, p in ((x, y), (y, x)):
+                if o.get("gap") == "1" and zb.queue is not None and zb.queue.ach is not None:
+                    # Как в разговоре экзамена: граница события 3 с перед вопросом (план и тема гаснут).
+                    zb.queue.ach.fill_(0.0)
+                    life.live(3000.0)
+                    zb.queue.ach.fill_(1.0)
                 trace.clear()
                 pop_tr.clear()
                 txt = life.reply(a)
@@ -141,15 +150,15 @@ def main(o: dict) -> None:
                         f"{nm[w]} {cx_[w]:.0f}/{d1_[w]:.0f}/{sn_[w]:.0f}" for w in range(n_ch)), flush=True)
                 for q in pops:
                     print(f"   BG {q:4s}: " + " ".join(f"{r[q]:4.0f}" for r in pop_tr[::2]), flush=True)
-                for k in ("cx", "hip", "qp", "qc", "snr", "th", "mot", "hz") if zb.queue is not None else ("cx", "snr", "th", "mot", "hz"):
-                    s = lambda w: " ".join(f"{r[k][w]:4.1f}" if k[0] in "qh" else f"{r[k][w]:4.0f}" for r in trace[::2])
+                for k in ("cx", "hip", "gate", "qp", "qc", "snr", "th", "mot", "hz") if zb.queue is not None else ("cx", "snr", "th", "mot", "hz"):
+                    s = lambda w: " ".join(f"{r[k][w]:4.1f}" if k[0] in "qhg" else f"{r[k][w]:4.0f}" for r in trace[::2])
                     print(f"   {k:3s} {a:8s}: {s(wa)}\n   {k:3s} {p:8s}: {s(wp)}", flush=True)
     if o.get("plot", "runs/order_trace.png"):
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        keys = ("cx", "snr", "th", "mot", "hz")
+        keys = ("cx", "hip", "gate", "qp", "qc", "hz") if zb.queue is not None else ("cx", "snr", "th", "mot", "hz")
         fig, ax = plt.subplots(len(keys), len(shots), figsize=(3.2 * len(shots), 2.0 * len(keys)), squeeze=False)
         for j, (a, p, said, tr, wa, wp) in enumerate(shots):
             t = [i * 50 for i in range(len(tr))]

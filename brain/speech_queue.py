@@ -110,6 +110,7 @@ class SpeechQueue:
         self.encode_override = None
         self.turn = torch.zeros((), dtype=torch.float64, device=device)    # след реплики собеседника (ворота хода)
         self.turn_keep = math.exp(-dt_ms / self.TURN_TAU_MS)
+        self.speaking = torch.zeros((), dtype=torch.float64, device=device)   # рот говорит (max громкости со следом)
         self.k = dt_ms / self.UNIT_MS
         self.motor_keep = math.exp(-dt_ms / self.MOUTH_TAU_MS)
         self.s_keep = math.exp(-dt_ms / self.SUPP_TAU_MS)
@@ -129,7 +130,7 @@ class SpeechQueue:
     def _turn_gate(self) -> torch.Tensor | float:
         if self.l4_cells is None:
             return 1.0
-        return ((self.turn - self.TURN_THR) / (1.0 - self.TURN_THR)).clamp(0.0, 1.0)
+        return ((self.turn - self.TURN_THR) / (1.0 - self.TURN_THR)).clamp(0.0, 1.0) * (1.0 - self.speaking)
 
     def state_dict(self) -> dict:
         return {k: getattr(self, k).clone() for k in ("p", "c", "s", "motor", "w")}
@@ -165,7 +166,12 @@ class SpeechQueue:
         self.s.mul_(self.s_keep).add_(loud * (1.0 - self.s_keep))
         s_now = torch.maximum(self.s, loud)
         if self.l4_cells is not None:
-            heard_now = (((self.l4_hz - self.L4_THR_HZ) / self.L4_SCALE_HZ).clamp(0.0, 1.0) * (1.0 - s_now)).max()
+            # Свой ход закрывает ворота: пока рот говорит любое слово, свой голос не продлевает след реплики, а план не
+            # пополняется (у авторов план загружен до начала высказывания). Иначе CA3, слыша свой голос (до 70 Гц),
+            # через хвост ворот (0.05–0.1) снова набирал сказанное — рот повторял слово по кругу, и оно переходило в
+            # следующий вопрос (runs/order_trace_turn_s2.log: на «мяукает» план уже держал «кошка» 4.8).
+            self.speaking = s_now.max()
+            heard_now = ((self.l4_hz - self.L4_THR_HZ) / self.L4_SCALE_HZ).clamp(0.0, 1.0).max() * (1.0 - self.speaking)
             self.turn.copy_(torch.maximum(self.turn * self.turn_keep, heard_now))
         gate = 1.0
         if self.recall and a is not None:
@@ -202,9 +208,10 @@ class SpeechQueue:
             e_out = wm.R[0].index_select(0, self.wm_out)[:, :wm.K].mean(0).double()
             self.wm_held.copy_(((e_out - self.WM_HELD_HZ) / (self.WM_FULL_HZ - self.WM_HELD_HZ)).clamp(0.0, 1.0))
             if self.recall and not self.encoding:
-                # Ответ на обращение: удерживаемая тема — вход плана, пока звучит реплика собеседника.
-                heard = ((self.l4_hz - self.L4_THR_HZ) / self.L4_SCALE_HZ).clamp(0.0, 1.0) * (1.0 - s_now)
-                u = u + self.WM_GAIN * self.wm_held * heard.max()
+                # Ответ на обращение: удерживаемая тема — вход плана в те же ворота хода (реплика собеседника; свой ход
+                # закрывает). Прежде ворота темы открывало любое слышимое слово, и своё «мяукает» впускало тему «кошка»
+                # обратно в план после стирания (runs/order_trace_gap_s2.log).
+                u = u + self.WM_GAIN * self.wm_held * self._turn_gate()
         if self.ach is not None:
             # Граница события (провал ACh, read: 3 с между предложениями): план гаснет — стойкая активность рабочей
             # памяти держится на мускариновом CAN-токе, как у EC III (Jochems & Yoshida 2015; ec3_persistent.py).

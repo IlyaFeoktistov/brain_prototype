@@ -7,7 +7,7 @@
 веха «с одного раза» учит копию в памяти (файл мозга не меняется).
 
     PYTHONPATH=. .venv/bin/python tools/age_exam.py brain=чат-по-очереди.pt [pairs=кошка:мяукает,собака:лает]
-        [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2 [wm=1]]]
+        [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2 [wm=1] [turn=0]]]
 """
 
 from __future__ import annotations
@@ -41,6 +41,10 @@ def main(o: dict) -> None:
         from brain.speech_queue import attach
 
         attach(mind.brain, recall=o.get("recall") == "1", wm=o.get("wm") == "1")  # очередь речи GODIVA (cfg.speech_queue[_recall])
+        if o.get("turn") == "0":
+            # Абляция ворот хода: вход плана при вспоминании открыт всегда (как до 2026-12-24 вечера).
+            mind.brain.circuits["bg_pfc"].queue.TURN_THR = -1e9
+            mind.brain.recompile()
     life = WordsLife(mind)
     pairs = [tuple(p.split(":")) for p in o.get("pairs", "кошка:мяукает,собака:лает").split(",")]
     asks = int(o.get("asks", 2))

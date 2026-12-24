@@ -74,7 +74,7 @@ def load_data():
 class JoglekarNet:
     """B независимых копий сети (зёрна seed + b) одной пачкой."""
 
-    def __init__(self, seed: int, device: str = "cuda", B: int = 1, cap_e: int = 64):
+    def __init__(self, seed: int, device: str = "cuda", B: int = 1, cap_e: int = 64, groups: int = 0, lam: float = 0.0):
         self.dev = dev = torch.device(device)
         self.B = B
         hier, fln, dist = load_data()
@@ -98,7 +98,24 @@ class JoglekarNet:
             w[0, a] = torch.where(same, loc, lr)
             # пре I: только местные I→E, I→I
             w[1, a] = torch.where(same, torch.where(post_e, -W_EI, -W_II), torch.zeros(()))
+        # [стык, не у авторов] Содержание (Dehaene & Changeux 2005, https://doi.org/10.1371/journal.pbio.0030141: в каждой
+        # зоне колонки под стимулы, дальние связи — между колонками одного стимула): E зоны делится на groups групп,
+        # доля lam средней силы дальних E→E — «своё к своему» (та же группа других зон, вероятность p_s = lam·p·groups,
+        # полный вес), остальное — случайно, как у авторов, с весом × (1 − lam). Средний вход клетки тот же.
+        self.G, self.lam = groups, lam
+        lr_ee = torch.zeros(N_AREA, N_AREA, dtype=torch.float64)       # полный вес дальних E→E [к, от]
+        for a in range(N_AREA):
+            for m in range(N_AREA):
+                if m != a:
+                    lr_ee[m, a] = MU_EE * (1.0 + ALPHA * h[m]) * f[m, a]
+        if groups:
+            if NE % groups:
+                raise ValueError(f"Joglekar: {NE} E не делится на {groups} групп")
+            for a in range(N_AREA):
+                lr_e = (post_area != a) & post_e
+                w[0, a] = torch.where(lr_e, w[0, a] * (1.0 - lam), w[0, a])
         self.w = w.float().to(dev)
+        self.lr_ee = lr_ee.float().to(dev)
         dmean = torch.tensor(dist) / SPEED                            # мс [к, от]
         dm = torch.zeros(N_AREA, N, dtype=torch.float64)
         for a in range(N_AREA):
@@ -145,6 +162,16 @@ class JoglekarNet:
         self.ring = torch.zeros(self.D * B * N + self.L_E, device=dev)
         self.trash = self.D * B * N + torch.arange(self.L_E, device=dev)
         self.bn = torch.arange(B * N, device=dev)
+        if groups:
+            self.GS = NE // groups
+            self.p_s = lam * P_LOCAL * groups
+            if not 0.0 < self.p_s < 1.0:
+                raise ValueError(f"Joglekar: p_s = {self.p_s} вне (0, 1)")
+            sp = (N_AREA - 1) * self.GS
+            self.L_S = -(-int(sp * self.p_s + 8 * math.sqrt(sp * self.p_s * (1 - self.p_s)) + 8) // 64) * 64
+            self.lr1p_s = math.log1p(-self.p_s)
+            self.k_hash_s = _h32(torch.arange(self.L_S, device=dev) + 0x7F4A7C15)
+            self.grec = torch.zeros(B, N_AREA, groups, device=dev)     # спайки E по (зона, группа) с прошлого сброса
 
     def _deliver(self, spk: torch.Tensor, kind: int) -> None:
         """Доставка спайков в кольцо, формы постоянны (для CUDA Graph). Цели — геометрическими скачками по своему
@@ -201,6 +228,38 @@ class JoglekarNet:
         # Пустые места — в L разных ячеек хвоста кольца (не в одну: атомарные сложения в один адрес идут очередью).
         dst = torch.where(ok, dst, self.trash[None, :L])
         self.ring.index_add_(0, dst.reshape(-1), torch.where(ok, w, 0.0).reshape(-1))
+        if kind == 0 and self.G:
+            self._deliver_content(key, valid, bb, pb, age)
+
+    def _deliver_content(self, key, valid, bb, pb, age) -> None:
+        """Дальние E→E «своё к своему»: та же группа во всех других зонах, Бернулли p_s скачками, полный вес."""
+
+        N, D, B, GS = self.N, self.D, self.B, self.GS
+        L = self.L_S
+        u = _h32(key[:, None] ^ self.k_hash_s[None, :])
+        gap = (torch.floor(torch.log((u.float() + 0.5) * 2.0**-32) / self.lr1p_s) + 1).clamp(max=2**20).int()
+        g3 = gap.view(gap.shape[0], -1, 64)
+        inner = torch.cumsum(g3, 2)
+        off = torch.cumsum(inner[:, :, -1], 1) - inner[:, :, -1]
+        pos = (inner + off[:, :, None]).view(gap.shape[0], -1).long() - 1
+        space = (N_AREA - 1) * GS
+        ok = (pos < space) & valid[:, None]
+        v = pos.clamp(max=space - 1)
+        a = self.area[pb][:, None]
+        k = v // GS
+        ap = k + (k >= a).long()                                   # зона цели (своя пропущена)
+        grp = (pb % NE) // GS
+        j = ap * NE + grp[:, None] * GS + v % GS
+        w = self.lr_ee[ap, a]
+        u1 = (_h32(u ^ 0x68E31DA4).float() + 0.5) / 2**32
+        u2 = _h32(u ^ 0x1B56C4E9).float() / 2**32
+        z = torch.sqrt(-2.0 * torch.log(u1)) * torch.cos(2.0 * math.pi * u2)
+        m = self.dmean[a, j]
+        steps = torch.round(m * (1.0 + 0.1 * z) / DT).long().clamp(1, D - 1) - age[:, None]
+        self.late.add_(((steps < 1) & ok).sum())
+        dst = (((self.t + steps.clamp(min=1)) % D) * B + bb[:, None]) * N + j
+        dst = torch.where(ok, dst, self.trash[None, :L])
+        self.ring.index_add_(0, dst.reshape(-1), torch.where(ok, w, 0.0).reshape(-1))
 
     def _step(self) -> None:
         B, N = self.B, self.N
@@ -223,6 +282,8 @@ class JoglekarNet:
         # Запись: спайки E по зонам за шаг.
         e = spk[:, :self.nE].float().view(B, N_AREA, NE).sum(2)
         self.rec.index_copy_(2, (self.t % self.CHUNK).view(1), e.unsqueeze(2))
+        if self.G:
+            self.grec.add_(spk[:, :self.nE].float().view(B, N_AREA, self.G, self.GS).sum(3))
         self.spk.copy_(spk)
         self.t.add_(1)
 
@@ -253,8 +314,11 @@ class JoglekarNet:
         self._graph.replay()
 
     def _state(self) -> dict:
-        return {"V": self.V, "ref": self.ref, "ring": self.ring, "t": self.t, "dropped": self.dropped, "rec": self.rec,
-                "q_id": self.q_id, "q_age": self.q_age, "late": self.late}
+        st = {"V": self.V, "ref": self.ref, "ring": self.ring, "t": self.t, "dropped": self.dropped, "rec": self.rec,
+              "q_id": self.q_id, "q_age": self.q_age, "late": self.late}
+        if self.G:
+            st["grec"] = self.grec
+        return st
 
 
 def poprate(counts: np.ndarray, binsize_ms: int = 10) -> np.ndarray:

@@ -18,6 +18,9 @@ from brain.mind import Mind
 from brain.server import WordsLife
 
 
+DIALOG_GAP_MS = 3000.0      # тишина перед разговором: прошлая тема гаснет
+
+
 def answer(life: WordsLife, word: str) -> list[str]:
     out = [x for x in life.reply(word).split("\n") if x.startswith("ответ")]
     said = out[0].split(":", 1)[1].strip() if out else ""
@@ -64,6 +67,34 @@ def main(o: dict) -> None:
                     both += 1
                     ordered += said.index(first) < said.index(second)     # порядок, как учили
     n = asks * 2 * len(pairs)
+
+    # Веха 36 мес «разговор в 2 обмена» (CDC: «talks with you in conversation using at least two back-and-forth
+    # exchanges»): обмен 1 — слово пары, обмен 2 — нейтральная реплика (незнакомое слово без пары); ответ на теме —
+    # слов этой пары больше, чем слов чужих пар. Без контекста прошлого обмена ответ на «а» один и тот же для всех тем —
+    # на теме не больше половины. Перед каждым разговором — тишина (прошлая тема гаснет).
+    neutral = o.get("neutral", "а")
+    pair_of = {w: i for i, pr in enumerate(pairs) for w in pr}
+
+    def on_topic(said: list[str], topic: int) -> bool:
+        mine = sum(1 for w in said if pair_of.get(w) == topic)
+        other = sum(1 for w in said if w in pair_of and pair_of[w] != topic)
+        return mine > other
+
+    talk, talks = 0, 0
+    life.live(DIALOG_GAP_MS)
+    ctrl = answer(life, neutral)
+    log.append(f"  контроль: «{neutral}» без разговора → {' '.join(ctrl) or '— молчит'}")
+    for _ in range(asks):
+        for x, y in pairs:
+            for first in (x, y):
+                life.live(DIALOG_GAP_MS)
+                said1 = answer(life, first)
+                said2 = answer(life, neutral)
+                ok = on_topic(said2, pair_of[first])
+                talk += ok
+                talks += 1
+                log.append(f"  разговор: «{first}» → {' '.join(said1) or '— молчит'}; «{neutral}» → "
+                           f"{' '.join(said2) or '— молчит'} {'✓' if ok else '✗'}")
     vocab = sum(1 for w in life.vocab if not w.startswith("_"))
     cap = life.port.cfg.words_count
 
@@ -88,7 +119,8 @@ def main(o: dict) -> None:
          f"по порядку {ordered}/{n}"),
         (36, "учится слову с одного раза (Carey & Bartlett 1978)", bool(fresh),
          "нет мест в порту" if fresh is None else ("да" if fresh else "нет")),
-        (36, "разговор в 2 обмена", False, "механизма нет (вопрос без контекста прошлого)"),
+        (36, "разговор в 2 обмена → на нейтральную реплику ответ на теме прошлого обмена", talk >= (3 * talks + 3) // 4,
+         f"на теме {talk}/{talks}"),
     ]
     skipped = ["12: машет «пока», понимает «нет»", "15: следует жесту, указывает", "18: одношаговое указание",
                "24: показывает в книге и части тела", "30: называет в книге, «я/мы»", "36: задаёт вопросы, своё имя"]

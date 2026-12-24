@@ -3239,6 +3239,9 @@ class SpikingBrain:
                                 channel_scaling=bool(getattr(self.cfg, "bg_channel_scaling", False)))
                 if hippo is not None:
                     print(f"BG: вход C1 канала — кора / гиппокамп {c.cortex_k['C1']} клеток", flush=True)
+                if tiles is not None and getattr(self.cfg, "speech_queue", False) and "motor" in self.areas:
+                    # Очередь речи GODIVA между плитками и каналами (brain/speech_queue.py).
+                    c.enable_queue(word_tiles(self, "L23", area="motor"))
             else:
                 c = circuit.TypedCircuit(net, area, self.cfg.dt_ms, self.device, self.generator,
                                          compact, capacity=self.cfg.event_capacity)

@@ -175,6 +175,7 @@ class LindahlZone:
                  hippo_share: float = 0.25, hippo_rest_hz: float = 0.42, channel_rate: bool = True,
                  channel_scaling: bool = False):
         self.area, self.device, self.dt = area, device, dt
+        self.hippo_rest_hz = hippo_rest_hz
         self.substeps = round(dt / DT)
         if abs(self.substeps * DT - dt) > 1e-9:
             raise ValueError(f"BG Lindahl: шаг мозга {dt} мс не кратен шагу авторов {DT} мс")
@@ -290,6 +291,8 @@ class LindahlZone:
         else:
             self.cortex_direct = [True] * len(CORTEX_INPUTS)
         self.channel_scaling = bool(channel_scaling and self.channel_rate)
+        self.queue = None                  # очередь речи (cfg.speech_queue) — enable_queue
+
 
         # --- этап «в»: пластичные синапсы кора → MSN (Stde), дофамин от VTA мозга ---
         self.pool = pool.to(device)
@@ -473,6 +476,15 @@ class LindahlZone:
     SCALE_STEP = 0.5
     SCALE_RANGE = (0.25, 4.0)
 
+    def enable_queue(self, motor_tiles: list[torch.Tensor]) -> None:
+        """Очередь речи GODIVA между плитками и каналами (cfg.speech_queue, brain/speech_queue.py)."""
+
+        from brain.speech_queue import SpeechQueue
+
+        if not self.channel_rate:
+            raise ValueError("очередь речи — только при каналах-словах с входом по частоте (bg_words, bg_channel_rate)")
+        self.queue = SpeechQueue(self.tile_frac.numel(), motor_tiles, self.dt, self.cortex_rest_hz, self.device)
+
     def homeostasis_update(self, rates: torch.Tensor, strength: float = 1.0) -> None:
         """Масштабирование синапсов кора → MSN канала по средним частотам окон (rates — средние мозга, Гц)."""
 
@@ -505,6 +517,14 @@ class LindahlZone:
                     0, self.hip_of, s.index_select(0, self.hip_cells)) / self.hip_size
                 self.hip_frac.mul_(self.rate_keep).add_(fh * (1.0 - self.rate_keep))
                 lam = lam + self.rate_kh * self.hip_frac.index_select(0, self.rate_ch)
+            if self.queue is not None:
+                # Очередь речи (cfg.speech_queue, brain/speech_queue.py): вход C1/C2 канала — клетки выбора GODIVA;
+                # плитка и образ CA3 идут в план очереди, в канал напрямую — нет.
+                per_s = self.dt * 1e-3
+                hz = self.queue.step(self.tile_frac * self.channel_gain / per_s,
+                                     self.hip_frac / per_s if self.hip_cells is not None else None, s)
+                rest = self.rate_k * self.cortex_rest_hz + self.rate_kh * self.hippo_rest_hz   # вход покоя, Гц
+                lam = rest * per_s * (hz / self.cortex_rest_hz).index_select(0, self.rate_ch)
             cin[0].index_copy_(0, self.rate_dst, torch.poisson(lam))
         if not self.stde:
             return cin, None

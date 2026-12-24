@@ -29,6 +29,10 @@ def main(o: dict) -> None:
     else:
         mind = Mind.load(o.get("brain", "runs/learned_s1_ec3swr.pt"))
     mind.cfg.autosave = False
+    if o.get("queue") == "1":
+        from brain.speech_queue import attach
+
+        attach(mind.brain)                                 # очередь речи GODIVA (cfg.speech_queue)
     b = mind.brain
     life = WordsLife(mind)
     mouth = life.murmur.mouth
@@ -57,6 +61,9 @@ def main(o: dict) -> None:
         trace.append({"cx": [float(rates[t].mean()) for t in l23], "snr": [float(rates[i].mean()) for i in snr_idx],
                       "th": [float(rates[i].mean()) for i in th_idx], "mot": [float(rates[t].mean()) for t in mt],
                       "hz": mouth.hz.tolist()})
+        q = zb.queue
+        if q is not None:
+            trace[-1]["qp"], trace[-1]["qc"] = q.p.tolist(), q.c.tolist()
         pop_tr.append({q: float(rates[i].mean()) for q, i in pops.items()})
         pop_tr[-1]["d1"] = [float(rates[i].mean()) for i in d1_idx]
 
@@ -98,8 +105,8 @@ def main(o: dict) -> None:
                         f"{nm[w]} {cx_[w]:.0f}/{d1_[w]:.0f}/{sn_[w]:.0f}" for w in range(n_ch)), flush=True)
                 for q in pops:
                     print(f"   BG {q:4s}: " + " ".join(f"{r[q]:4.0f}" for r in pop_tr[::2]), flush=True)
-                for k in ("cx", "snr", "th", "mot", "hz"):
-                    s = lambda w: " ".join(f"{r[k][w]:4.0f}" for r in trace[::2])
+                for k in ("cx", "qp", "qc", "snr", "th", "mot", "hz") if zb.queue is not None else ("cx", "snr", "th", "mot", "hz"):
+                    s = lambda w: " ".join(f"{r[k][w]:4.1f}" if k[0] == "q" else f"{r[k][w]:4.0f}" for r in trace[::2])
                     print(f"   {k:3s} {a:8s}: {s(wa)}\n   {k:3s} {p:8s}: {s(wp)}", flush=True)
     if o.get("plot", "runs/order_trace.png"):
         import matplotlib

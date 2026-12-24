@@ -34,6 +34,10 @@ def main(o: dict) -> None:
     else:
         mind = Mind.load(o.get("brain", "чат-по-очереди.pt"))
     mind.cfg.autosave = False
+    if o.get("queue") == "1":
+        from brain.speech_queue import attach
+
+        attach(mind.brain)                                 # очередь речи GODIVA (cfg.speech_queue)
     life = WordsLife(mind)
     pairs = [tuple(p.split(":")) for p in o.get("pairs", "кошка:мяукает,собака:лает").split(",")]
     asks = int(o.get("asks", 2))

@@ -286,6 +286,11 @@ class BrainConfig:
     # речевой моторной коре (anatomy, PathwaySpec.word_map). Топография каналов петли BG — таламус — кора (Alexander,
     # DeLong & Strick 1986) доведена до слова; на деле она грубее. Нужен bg_words.
     speech_out: bool = False
+    # [упрощение] Очередь речи (ISSUES 63): слой плана и слой выбора GODIVA (Bohland et al. 2010) между плитками L2/3
+    # и каналами BG — слова высказывания выходят по одному, сильнейшее первым, сказанное гасится (brain/speech_queue.py).
+    # Без неё плитка партнёра загорается вместе с услышанной и оба канала открываются разом (tools/order_trace.py).
+    # Нужны bg_words и speech_out.
+    speech_queue: bool = False
     # Входов SNr на клетку VA/VLa и PSP, мВ, при речевом выходе: SNr речевого канала берёт роль GPi для своей группы
     # VA/VLa — числа пути GPi → таламус (anatomy: 30 по −2 мВ [сверить]); числа SNr → MD (25 × −0.51) таламус не держат.
     speech_snr: tuple = (30, -2.0)

@@ -307,13 +307,24 @@ class WordsLife:
             self.vocab_path.write_text(json.dumps(self.vocab, ensure_ascii=False), encoding="utf-8")
         return self.vocab.index(word)
 
-    def _hear(self, w: int | list[int]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Покой (тишина REST_MS) и ответ в окне чтения, частоты всех клеток."""
+    def _hear(self, w: int | list[int], after=None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Покой (тишина REST_MS) и ответ в окне чтения, частоты всех клеток. after(частоты окна, мс) — вызывается
+        на тишине после слова окнами ANSWER_WIN (прибор ответа: рот может заговорить сразу по концу слова)."""
 
         rest = self._observe(self.REST_MS)
         r = self._observe(self.ON_MS, w) * self.ON_MS
-        r += self._observe(self.READ_MS - self.ON_MS) * (self.READ_MS - self.ON_MS)
-        self._observe(self.OFF_MS - self.READ_MS)
+        if after is None:
+            r += self._observe(self.READ_MS - self.ON_MS) * (self.READ_MS - self.ON_MS)
+            self._observe(self.OFF_MS - self.READ_MS)
+            return rest, r / self.READ_MS
+        t = self.ON_MS
+        while t < self.OFF_MS - 1e-6:
+            d = min(self.ANSWER_WIN, self.OFF_MS - t)
+            x = self._observe(d)
+            if t < self.READ_MS:
+                r += x * min(d, self.READ_MS - t)
+            after(x, d)
+            t += d
         return rest, r / self.READ_MS
 
     REST_AFTER_READ_MS = 15_000.0   # покой после чтения с swr_depression: частота событий сходится за ~10–15 с
@@ -377,7 +388,18 @@ class WordsLife:
             return "у этого мозга нет порта слов (орган «слова») — слово подать некуда"
         words = text.lower().split()[: self.MAX_WORDS]
         out = []
-        for word in words:
+        said: list[str] = []
+        speaking = self.murmur is not None and getattr(self.mind.cfg, "murmur", True)
+
+        def listen(r, ms):
+            # Ответ — всё, что всплыло после конца последнего слова реплики (рот с очередью речи начинает сразу:
+            # прибор с 600 мс после слова терял первое сказанное, runs/order_trace_q_s1.log, 2026-12-24).
+            self.murmur.read(r, ms)
+            for x in self.murmur.above:
+                if x not in said:
+                    said.append(x)
+
+        for i, word in enumerate(words):
             if "+" in word:
                 # «кошка+мяукает» — слова звучат разом (учитель показывает два сразу, как ребёнку: видит кошку и
                 # слышит «мяу»); память пар связывает одновременное (ISSUES 61). Отпечатки прибора — по одиночным.
@@ -386,7 +408,7 @@ class WordsLife:
                 out.append(f"«{word}» — слова {', '.join(str(i + 1) for i in ids)} порта разом")
                 continue
             w = self._word(word)
-            rest, resp = self._hear(w)
+            rest, resp = self._hear(w, listen if speaking and i == len(words) - 1 else None)
             heard = 1 + max((self.prints.get(t, {}).get(w, (None, 0))[1] for t, _ in self.zones), default=0)
             out.append(f"«{word}» — слово {w + 1} порта, слышит {heard}-й раз")
             for title, cells in self.zones:
@@ -413,10 +435,9 @@ class WordsLife:
                 self.murmur.learn(w, self.murmur_book[w][0])
         if len(text.split()) > self.MAX_WORDS:
             out.append(f"(прозвучали первые {self.MAX_WORDS} слов)")
-        if self.murmur is not None and getattr(self.mind.cfg, "murmur", True):
+        if speaking:
             # Ответ: после реплики мозг ANSWER_MS живёт в тишине; слова, всплывшие выше своего фона (прибор
             # Murmur — электрод, не речь, ISSUES 58), — ответ. С памятью пар (cfg.pair_memory) всплывает связанное.
-            said = []
             t = 0.0
             while t < self.ANSWER_MS:
                 r = self._observe(self.ANSWER_WIN)

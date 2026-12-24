@@ -74,7 +74,7 @@ def load_data():
 class JoglekarNet:
     """B независимых копий сети (зёрна seed + b) одной пачкой."""
 
-    def __init__(self, seed: int, device: str = "cuda", B: int = 1):
+    def __init__(self, seed: int, device: str = "cuda", B: int = 1, cap_e: int = 64):
         self.dev = dev = torch.device(device)
         self.B = B
         hier, fln, dist = load_data()
@@ -112,62 +112,149 @@ class JoglekarNet:
                                  dtype=torch.long, device=dev)
         g = torch.Generator(device=dev).manual_seed(324823 + seed)
         self.gen = g
+        torch.cuda.manual_seed(324823 + seed) if dev.type == "cuda" else torch.manual_seed(324823 + seed)   # шум шага
         self.V = VR + torch.rand(B, N, device=dev, generator=g) * (VT - VR)
         self.ref = torch.zeros(B, N, dtype=torch.long, device=dev)     # шагов рефрактерности осталось
-        self.ring = torch.zeros(self.D * B * N, device=dev)
-        self.t = 0
+        self.t = torch.zeros((), dtype=torch.long, device=dev)
+        self.dropped = torch.zeros((), dtype=torch.long, device=dev)
+        self.spk = torch.zeros(B, N, dtype=torch.bool, device=dev)
+        self.CHUNK = 100                                               # шагов в записи CUDA Graph (10 мс)
+        self.rec = torch.zeros(B, N_AREA, self.CHUNK, device=dev)      # спайки E по зонам за шаги записи
+        self._graph = None
         self.tau = torch.where(self.is_e, TAU_E, TAU_I).float()
         self.mu = torch.where(self.is_e, MU_E, MU_I).float()
         self.inp = torch.zeros(B, N, device=dev)                       # внешний ток, мВ (как inputtoE1)
         # Brian2: свободна, когда timestep(t − lastspike) ≥ timestep(tref) — через 20 шагов; счётчик уменьшается в конце
         # шага, поэтому ставится 20 − 1.
         self.tref_steps = int(round(TREF / DT)) - 1
+        # Скачков на пре с запасом: E — N·p = 5800 ± 72, берём +8σ; I — 2000·p = 200 ± 13.4, +8σ (недобор — хвост
+        # пространства без связей, вероятность ~1e-15).
+        self.L_E = -(-int(N * P_LOCAL + 8 * math.sqrt(N * P_LOCAL * (1 - P_LOCAL))) // 64) * 64
+        self.L_I = -(-int((NE + NI) * P_LOCAL + 8 * math.sqrt((NE + NI) * P_LOCAL * (1 - P_LOCAL))) // 64) * 64
+        self.k_hash = _h32(torch.arange(self.L_E, device=dev) + 0x2545F491)
+        self.lr1p = math.log1p(-P_LOCAL)
+        # Ёмкость выстреливших за шаг 0.1 мс: фон — ~7 E и ~7 I; зрительный поток на 150 Гц (5 зон) — ~120 E; I до 500 Гц
+        # в 5 зонах — ~100. Сверх — dropped (сверка смотрит счёт).
+        self.CAP_I = 256 * B
+        # E — ~6000 мест на спайк: доставка 64 за шаг, излишек — в очередь (старшие первыми, задержка минус возраст:
+        # время прихода то же, пока очередь моложе минимальной задержки 2 мс). Опоздавшие — счёт late.
+        self.CAP_E, self.NEW_E, self.Q_E = cap_e * B, max(1024, cap_e) * B, 4096 * B
+        self.q_id = torch.full((self.Q_E,), B * self.nE, dtype=torch.long, device=dev)
+        self.q_age = torch.zeros(self.Q_E, dtype=torch.long, device=dev)
+        self.late = torch.zeros((), dtype=torch.long, device=dev)
+        self.ring = torch.zeros(self.D * B * N + self.L_E, device=dev)
+        self.trash = self.D * B * N + torch.arange(self.L_E, device=dev)
+        self.bn = torch.arange(B * N, device=dev)
 
-    def _targets(self, b: torch.Tensor, pre: torch.Tensor, chunk: int = 256):
-        """Доставка спайков пре (пачка b) в кольцо: связь — хэш (b, pre, post) < p, задержка — хэш → нормальная."""
+    def _deliver(self, spk: torch.Tensor, kind: int) -> None:
+        """Доставка спайков в кольцо, формы постоянны (для CUDA Graph). Цели — геометрическими скачками по своему
+        пространству постов (E: все N клеток; I: 2000 клеток своей зоны): скачок ~ Geom(p) — та же проводка Бернулли
+        с p = 0.1, но на спайк ~6000 (I — ~200) мест вместо N. Скачок k и задержка связи — хэш (зерно, пре, k): связи
+        постоянны. Выстреливших сверх ёмкости — счёт dropped."""
 
-        N, D = self.N, self.D
-        pthr = int(P_LOCAL * 2**32)   # p местных и дальних одинаковы (0.1)
-        for s in range(0, len(pre), chunk):
-            pb, bb = pre[s:s + chunk], b[s:s + chunk]
-            key = _h32(self.salt[bb] ^ _h32(pb + 0x9E3779B9))                         # [n]
-            u = _h32(key[:, None] ^ self.post[None, :])                                 # [n, N]
-            pe = (pb < self.nE).long()
-            a = self.area[pb]
-            w = self.w[1 - pe, a]                                                       # [n, N]
-            i, j = ((u < pthr) & (w != 0)).nonzero(as_tuple=True)
-            # задержка (только у существующих связей): местные — 2 мс; дальние — N(m, 0.1 m), Бокс — Мюллер из хэшей
-            uc = u[i, j]
-            u1 = (_h32(uc ^ 0x68E31DA4).float() + 0.5) / 2**32
-            u2 = _h32(uc ^ 0x1B56C4E9).float() / 2**32
-            z = torch.sqrt(-2.0 * torch.log(u1)) * torch.cos(2.0 * math.pi * u2)
-            ai = a[i]
-            m = self.dmean[ai, j]
-            d = torch.where(self.local[ai, j], m, m * (1.0 + 0.1 * z))
-            steps = torch.round(d / DT).long().clamp(1, D - 1)
-            dst = (((self.t + steps) % D) * self.B + bb[i]) * N + j
-            self.ring.index_add_(0, dst, w[i, j])
+        N, D, B = self.N, self.D, self.B
+        if kind == 0:
+            flat, cap, L, space, n0, npre = spk[:, :self.nE].reshape(-1), self.CAP_E, self.L_E, N, 0, self.nE
+            S = B * npre
+            new = torch.nonzero_static(flat, size=self.NEW_E, fill_value=S).squeeze(1)
+            self.dropped.add_((flat.sum() - self.NEW_E).clamp(min=0))
+            ids = torch.cat([self.q_id, new])
+            ages = torch.cat([self.q_age, torch.zeros_like(new)])
+            # Очередь старше новых и упорядочена по возрасту — сжатие с сохранением порядка (без сортировки).
+            keep = torch.nonzero_static(ids < S, size=ids.numel(), fill_value=ids.numel()).squeeze(1)
+            ids = torch.cat([ids, ids.new_full((1,), S)])[keep]
+            ages = torch.cat([ages, ages.new_zeros(1)])[keep]
+            idx, age = ids[:cap], ages[:cap]
+            rest_id, rest_age = ids[cap:cap + self.Q_E], ages[cap:cap + self.Q_E]
+            self.dropped.add_((ids[cap + self.Q_E:] < S).sum())
+            self.q_id.copy_(rest_id)
+            self.q_age.copy_(torch.where(rest_id < S, rest_age + 1, 0))
+        else:
+            flat, cap, L, space, n0, npre = spk[:, self.nE:].reshape(-1), self.CAP_I, self.L_I, NE + NI, self.nE, N - self.nE
+            idx = torch.nonzero_static(flat, size=cap, fill_value=B * npre).squeeze(1)
+            age = torch.zeros_like(idx)
+            self.dropped.add_((flat.sum() - cap).clamp(min=0))
+        valid = idx < B * npre
+        bb = (idx // npre).clamp(max=B - 1)
+        pb = n0 + idx % npre
+        key = _h32(self.salt[bb] ^ _h32(pb + 0x9E3779B9))                                 # [cap]
+        u = _h32(key[:, None] ^ self.k_hash[None, :L])                                      # [cap, L]
+        gap = (torch.floor(torch.log((u.float() + 0.5) * 2.0**-32) / self.lr1p) + 1).clamp(max=2**20).int()
+        # Сумма скачков в два уровня (блоки по 64): длинная сумма по строке плохо делится между потоками карты.
+        g3 = gap.view(gap.shape[0], -1, 64)
+        inner = torch.cumsum(g3, 2)
+        off = torch.cumsum(inner[:, :, -1], 1) - inner[:, :, -1]
+        pos = (inner + off[:, :, None]).view(gap.shape[0], -1).long() - 1
+        ok = (pos < space) & valid[:, None]
+        v = pos.clamp(max=space - 1)
+        a = self.area[pb][:, None]
+        j = v if kind == 0 else torch.where(v < NE, a * NE + v, self.nE + a * NI + (v - NE))
+        w = self.w[kind, a, j]
+        u1 = (_h32(u ^ 0x68E31DA4).float() + 0.5) / 2**32
+        u2 = _h32(u ^ 0x1B56C4E9).float() / 2**32
+        z = torch.sqrt(-2.0 * torch.log(u1)) * torch.cos(2.0 * math.pi * u2)
+        m = self.dmean[a, j]
+        d = torch.where(self.local[a, j], m, m * (1.0 + 0.1 * z))
+        steps = torch.round(d / DT).long().clamp(1, D - 1) - age[:, None]
+        self.late.add_(((steps < 1) & ok).sum())
+        dst = (((self.t + steps.clamp(min=1)) % D) * B + bb[:, None]) * N + j
+        # Пустые места — в L разных ячеек хвоста кольца (не в одну: атомарные сложения в один адрес идут очередью).
+        dst = torch.where(ok, dst, self.trash[None, :L])
+        self.ring.index_add_(0, dst.reshape(-1), torch.where(ok, w, 0.0).reshape(-1))
 
-    def step(self) -> torch.Tensor:
+    def _step(self) -> None:
         B, N = self.B, self.N
         free = self.ref == 0
-        noise = torch.randn(B, N, device=self.dev, generator=self.gen)
+        noise = torch.randn(B, N, device=self.dev)
         dv = (-(self.V - VR) + self.inp + self.mu) * (DT / self.tau) + SIGMA * math.sqrt(DT) / torch.sqrt(self.tau) * noise
-        self.V = torch.where(free, self.V + dv, self.V)
-        spk = (self.V > VT) & free
-        slot = self.t % self.D
-        arr = self.ring[slot * B * N:(slot + 1) * B * N].view(B, N)
+        V = torch.where(free, self.V + dv, self.V)
+        spk = (V > VT) & free
+        # Кольцо — только плоское, по индексам: изменение через вид в графе torch.compile копирует всё кольцо на шаг.
+        cells = (self.t % self.D) * (B * N) + self.bn
+        arr = self.ring.index_select(0, cells).view(B, N)
         # Brian2: переменная клетки в рефрактерности только для чтения — пришедшие спайки не действуют (доставка после
         # порога: только что выстрелившие тоже рефрактерны). https://brian2.readthedocs.io/en/stable/user/refractoriness.html
-        self.V = torch.where(free & ~spk, self.V + arr, self.V)
-        arr.zero_()
-        self.V = torch.where(spk, torch.full_like(self.V, VRESET), self.V)
-        self.ref = torch.where(spk, torch.full_like(self.ref, self.tref_steps), (self.ref - 1).clamp(min=0))
-        b, pre = spk.nonzero(as_tuple=True)
-        if len(pre):
-            self._targets(b, pre)
-        self.t += 1
-        return spk
+        V = torch.where(free & ~spk, V + arr, V)
+        self.ring.index_fill_(0, cells, 0.0)
+        self.V.copy_(torch.where(spk, torch.full_like(V, VRESET), V))
+        self.ref.copy_(torch.where(spk, torch.full_like(self.ref, self.tref_steps), (self.ref - 1).clamp(min=0)))
+        self._deliver(spk, 0)
+        self._deliver(spk, 1)
+        # Запись: спайки E по зонам за шаг.
+        e = spk[:, :self.nE].float().view(B, N_AREA, NE).sum(2)
+        self.rec.index_copy_(2, (self.t % self.CHUNK).view(1), e.unsqueeze(2))
+        self.spk.copy_(spk)
+        self.t.add_(1)
+
+    def run_chunk(self) -> None:
+        """CHUNK шагов (CUDA Graph на собранном шаге; без CUDA — по шагу)."""
+
+        if self.dev.type != "cuda":
+            for _ in range(self.CHUNK):
+                self._step()
+            return
+        if self._graph is None:
+            step = torch.compile(self._step, dynamic=False)
+            saved = {k: v.clone() for k, v in self._state().items()}
+            st = torch.cuda.Stream()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                for _ in range(2):
+                    for _ in range(self.CHUNK):
+                        step()
+            torch.cuda.current_stream().wait_stream(st)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                for _ in range(self.CHUNK):
+                    step()
+            for k, v in self._state().items():
+                v.copy_(saved[k])
+            self._graph = g
+        self._graph.replay()
+
+    def _state(self) -> dict:
+        return {"V": self.V, "ref": self.ref, "ring": self.ring, "t": self.t, "dropped": self.dropped, "rec": self.rec,
+                "q_id": self.q_id, "q_age": self.q_age, "late": self.late}
 
 
 def poprate(counts: np.ndarray, binsize_ms: int = 10) -> np.ndarray:
@@ -179,28 +266,25 @@ def poprate(counts: np.ndarray, binsize_ms: int = 10) -> np.ndarray:
 
 
 def run(seed: int, curr: float, area: int = 0, B: int = 1, device: str = "cuda", duration_ms: float = 550.0,
-        on_ms: float = 300.0, dur_ms: float = 150.0, seizure_hz: float = 100.0):
-    """Опыт consciousness.py: ток curr мВ в E зоны area с 300 по 450 мс; poprate [B, 29, 541]."""
+        on_ms: float = 300.0, dur_ms: float = 150.0, seizure_hz: float = 100.0, cap_e: int = 64):
+    """Опыт consciousness.py: ток curr мВ в E зоны area с 300 по 450 мс; poprate [B, 29, 541] (None — судорога)."""
 
-    net = JoglekarNet(seed, device, B)
-    steps = int(round(duration_ms / DT))
-    t_on, t_off = int(round(on_ms / DT)), int(round((on_ms + dur_ms) / DT))
+    net = JoglekarNet(seed, device, B, cap_e)
+    chunk_ms = net.CHUNK * DT
     cells = slice(area * NE, (area + 1) * NE)
     per_ms = int(round(1.0 / DT))
-    counts = torch.zeros(B, N_AREA, int(duration_ms), device=net.dev)
-    acc = torch.zeros(B, N_AREA, device=net.dev)
-    eidx = net.area[:net.nE]
-    for t in range(steps):
-        if t == t_on:
-            net.inp[:, cells] = curr
-        if t == t_off:
-            net.inp[:, cells] = 0.0
-        spk = net.step()
-        acc.index_add_(1, eidx, spk[:, :net.nE].float())
-        if (t + 1) % per_ms == 0:
-            counts[:, :, t // per_ms] = acc
-            acc.zero_()
-        if (t + 1) % 100 == 0 and float(counts[:, :, max(0, t // per_ms - 9):t // per_ms + 1].mean()) * 1000 / NE > seizure_hz:
-            print(f"  судорога на {t * DT:.0f} мс (средняя E > {seizure_hz} Гц) — стоп", flush=True)
+    counts = []
+    for c in range(int(round(duration_ms / chunk_ms))):
+        t_ms = c * chunk_ms
+        net.inp[:, cells] = curr if on_ms <= t_ms < on_ms + dur_ms else 0.0
+        net.run_chunk()
+        r = net.rec.view(B, N_AREA, -1, per_ms).sum(3)
+        counts.append(r.clone())
+        if float(r.mean()) * 1000 / NE > seizure_hz:
+            print(f"  судорога на {t_ms + chunk_ms:.0f} мс (средняя E > {seizure_hz} Гц) — стоп; потеряно {int(net.dropped)}, "
+                  f"опоздавших связей {int(net.late)}", flush=True)
             return None
-    return np.stack([poprate(c) for c in counts.cpu().numpy()])
+    if int(net.dropped) or int(net.late):
+        print(f"  потеряно спайков сверх ёмкости: {int(net.dropped)}, опоздавших связей: {int(net.late)}", flush=True)
+    counts = torch.cat(counts, 2).cpu().numpy()
+    return np.stack([poprate(c) for c in counts])

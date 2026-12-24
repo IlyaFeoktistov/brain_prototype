@@ -1,7 +1,7 @@
 """
 Сверка переноса Joglekar et al. 2018 (brain/joglekar_net.py) с сохранёнными результатами авторов.
 
-    PYTHONPATH=. .venv/bin/python tools/joglekar_bench.py [mode=v1|s1] [curr=6.0] [seeds=1] [B=1]
+    PYTHONPATH=. .venv/bin/python tools/joglekar_bench.py [mode=v1|s1] [curr=6.0] [seeds=1] [B=1] [cap=64]
 
 v1: ток в V1 — эталон poprate_orig/poprate_curr_6.0_seed_*.npy (5 зёрен авторов).
 s1: ток в соматосенсорную зону 2 — эталон poprate_curr_S1inp_6.9_seed_1 (нет зажигания) и 7.0_seed_2 (есть).
@@ -42,7 +42,7 @@ def main(o: dict) -> None:
     print(f"{'фон авторов':22s}", bg)
     for s in seeds:
         t = time.time()
-        p = run(s, curr, area, B=B)
+        p = run(s, curr, area, B=B, cap_e=int(o.get("cap", 64)))
         print(f"наш ток {curr} зерно {s} ×{B} ({time.time() - t:.0f} с)", flush=True)
         if p is None:
             continue

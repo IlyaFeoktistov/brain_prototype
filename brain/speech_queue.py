@@ -18,6 +18,9 @@ A_p 0.1, A_c 1, B 5; единица времени 150 мс (GODIVA2ms). Сты�
   со следом SUPP_TAU_MS; у авторов — подавление выхода DIVA после слога;
 - выход: вход C1/C2 канала BG — частота клеток выбора-победителя, покой канала + OUT_HZ × [c − 3]₊/(B − 3); кора и CA3 в канал напрямую больше
   не идут (клетки выбора — корковые, IFS/пре-SMA, проецируются в стриатум).
+Часть 2 (cfg.speech_queue_recall): порядок плана — из памяти. При чтении план получает градиент первичности сам (первое
+слово пары в 2 раза сильнее: стенд runs/tmp/godiva_seq.py), ансамбли CA3 слов учат его рисунок (outstar); в чате вход
+плана — только от вызванных ансамблей CA3 через выученный рисунок: любое слово пары загружает план в выученном порядке.
 Заменить на: план и выбор спайковыми популяциями ПФК (рабочая память с градиентом, торможение выбранного).
 """
 
@@ -35,15 +38,25 @@ class SpeechQueue:
     # 30–50 Гц, ожидаемое партнёром 15–30 (tools/order_trace.py, runs/order_trace_ep_ch_s1.log) → u ~0.25–1.
     IN_THR_HZ = 6.0
     IN_SCALE_HZ = 40.0
-    HIP_THR_HZ = 1.0                 # образ CA3: покой 0.42, вспомненное 2–3 Гц (config bg_hippo)
-    HIP_SCALE_HZ = 4.0
+    # Ансамбль слова CA3: у памяти пар покой 0.42, вспомненное 2–3 Гц (config bg_hippo); у CA3 Ecker покой 0.3,
+    # удерживаемое ~8.5, звучащее ~19 Гц (brain/ecker_zone.py MF_WORD_HZ) [стык, подбор по одному замеру].
+    HIP_THR_HZ = 5.0                 # покой групп 1–3 Гц: при 2 план набирался из шума (runs/order_trace_qr_s1.log)
+    HIP_SCALE_HZ = 15.0
     WIN = 3.0                        # победитель: c > 3 стирает план (10 [c − 3]₊², update_IFS.m)
     OUT_HZ = 40.0                    # частота выбранного — как у услышанного слова в плитке
     SUPP_TAU_MS = 300.0              # след «сказано» — дольше гашения выбора до нуля (стенд runs/tmp/godiva_ifs.py)
+    # [стык, подбор] outstar CA3 → план: τ записи — за чтение пары (~1 с активного ансамбля) рисунок наполовину;
+    # усиление вспоминания — вход верхнего слова ~1 (как у авторов градиент нормирован к 1) при активности CA3 ~0.5.
+    L4_THR_HZ = 5.0                  # [стык, подбор] L4 плитки: звучащее слово ~15–30 Гц, покой 1–3
+    L4_SCALE_HZ = 20.0
+    FLUSH_TAU_MS = 100.0             # гашение плана на границе [оценка: стойкая стрельба гаснет за доли секунды]
+    LEARN_TAU_MS = 1000.0
+    REC_GAIN = 2.0
     SUB = 4                          # подшаги Эйлера на шаг мозга (шаг 0.5 мс = 0.0033 единицы; стенд — 0.001)
     MOUTH_TAU_MS, ON_HZ, FULL_HZ = 500.0, 10.0, 15.0    # как brain/body.Mouth
 
-    def __init__(self, n_ch: int, motor_tiles: list[torch.Tensor], dt_ms: float, rest_hz: float, device):
+    def __init__(self, n_ch: int, motor_tiles: list[torch.Tensor], dt_ms: float, rest_hz: float, device,
+                 mem_groups: list[torch.Tensor] | None = None, l4_tiles: list[torch.Tensor] | None = None):
         self.dt_ms, self.rest_hz = dt_ms, rest_hz
         z = lambda: torch.zeros(n_ch, dtype=torch.float64, device=device)
         self.p, self.c, self.s, self.motor = z(), z(), z(), z()
@@ -51,12 +64,34 @@ class SpeechQueue:
         sizes = torch.tensor([len(t) for t in motor_tiles])
         self.motor_of = torch.repeat_interleave(torch.arange(n_ch), sizes).to(device)
         self.motor_size = sizes.to(device, torch.float64)
+        # Ансамбли слов CA3 (номера клеток мозга) — источник outstar; частота сглажена как вход канала (50 мс).
+        self.mem_cells = None
+        if mem_groups is not None:
+            self.mem_cells = torch.cat([g.to(device) for g in mem_groups])
+            ms = torch.tensor([len(g) for g in mem_groups])
+            self.mem_of = torch.repeat_interleave(torch.arange(len(mem_groups)), ms).to(device)
+            self.mem_size = ms.to(device, torch.float64)
+            self.mem_hz = torch.zeros(len(mem_groups), dtype=torch.float64, device=device)
+            self.mem_keep = math.exp(-dt_ms / 50.0)
+        # Плитки L4 слов — вход плана при записи (услышанное, без ожиданий коры).
+        self.l4_cells = None
+        if l4_tiles is not None:
+            self.l4_cells = torch.cat([t.to(device) for t in l4_tiles])
+            ls = torch.tensor([len(t) for t in l4_tiles])
+            self.l4_of = torch.repeat_interleave(torch.arange(len(l4_tiles)), ls).to(device)
+            self.l4_size = ls.to(device, torch.float64)
+            self.l4_hz = torch.zeros(len(l4_tiles), dtype=torch.float64, device=device)
+        self.w = torch.zeros(n_ch, n_ch, dtype=torch.float64, device=device)   # CA3 слова → план (outstar)
+        self.ach = None                  # ACh границы события (CA3 Ecker words.ach_gate: 0 — граница) — attach
+        self.recall = False              # cfg.speech_queue_recall: вход плана при вспоминании — от CA3 по w
+        self.encoding = False            # запись (чтение) — движок ставит = мозг.plasticity; encode_override — опыт
+        self.encode_override = None
         self.k = dt_ms / self.UNIT_MS
         self.motor_keep = math.exp(-dt_ms / self.MOUTH_TAU_MS)
         self.s_keep = math.exp(-dt_ms / self.SUPP_TAU_MS)
 
     def state_dict(self) -> dict:
-        return {k: getattr(self, k).clone() for k in ("p", "c", "s", "motor")}
+        return {k: getattr(self, k).clone() for k in ("p", "c", "s", "motor", "w")}
 
     def load_state_dict(self, st: dict) -> None:
         for k, v in st.items():
@@ -67,8 +102,40 @@ class SpeechQueue:
         Возвращает частоту входа каналов BG, Гц."""
 
         u = ((tile_hz - self.rest_hz - self.IN_THR_HZ).clamp(min=0.0) / self.IN_SCALE_HZ)
-        if hip_hz is not None:
-            u = u + (hip_hz - self.HIP_THR_HZ).clamp(min=0.0) / self.HIP_SCALE_HZ
+        a = None
+        if self.mem_cells is not None:
+            mh = torch.zeros_like(self.mem_hz).index_add_(0, self.mem_of, spikes.index_select(0, self.mem_cells)
+                                                          .to(torch.float64)) / self.mem_size / (self.dt_ms * 1e-3)
+            self.mem_hz.mul_(self.mem_keep).add_(mh * (1.0 - self.mem_keep))
+            n = min(self.mem_hz.numel(), u.numel())
+            a = torch.zeros_like(u)
+            a[:n] = ((self.mem_hz[:n] - self.HIP_THR_HZ) / self.HIP_SCALE_HZ).clamp(0.0, 1.0)
+        elif hip_hz is not None:
+            a = ((hip_hz - self.HIP_THR_HZ) / self.HIP_SCALE_HZ).clamp(0.0, 1.0)     # активность ансамбля CA3 слова
+        if self.l4_cells is not None:
+            lh = torch.zeros_like(self.l4_hz).index_add_(0, self.l4_of, spikes.index_select(0, self.l4_cells)
+                                                         .to(torch.float64)) / self.l4_size / (self.dt_ms * 1e-3)
+            self.l4_hz.mul_(self.mem_keep if self.mem_cells is not None else 0.99).add_(
+                lh * (1.0 - (self.mem_keep if self.mem_cells is not None else 0.99)))
+        gate = 1.0
+        if self.recall and a is not None:
+            if self.encoding:
+                if self.l4_cells is not None:
+                    # Запись — от услышанного (L4): в L2/3 уже есть ожидание коры (e-prop поднимает партнёра на
+                    # первом слове), и план получал партнёра дважды — рисунок с обратным градиентом
+                    # (runs/order_trace_qr_s1.log: кошка 0.23 < мяукает 0.38).
+                    u = ((self.l4_hz - self.L4_THR_HZ).clamp(min=0.0) / self.L4_SCALE_HZ)
+                # Запись (ацетилхолин высок — вход от чувств, Hasselmo 2006): план — от услышанного, выбор закрыт
+                # (у авторов ворота таламуса закрыты до начала высказывания, update_IFS.m thalGate); ансамбль CA3
+                # каждого слова учит рисунок плана — outstar Гроссберга: dw = a (p/B − w) / τ (Grossberg 1978;
+                # список → градиент первичности, Grossberg & Pearson 2008, https://doi.org/10.1037/a0012973).
+                gate = 0.0
+                self.w.add_((self.dt_ms / self.LEARN_TAU_MS) * a[:, None] * (self.p[None, :] / self.B - self.w))
+            else:
+                # Вспоминание: вход плана — только от памяти, вызванной словом (ансамбли CA3 × выученный рисунок).
+                u = self.REC_GAIN * (a[None, :] @ self.w)[0]
+        elif a is not None:
+            u = u + a
         m = torch.zeros_like(self.motor).index_add_(0, self.motor_of, spikes.index_select(0, self.motor_cells)
                                                      .to(torch.float64)) / self.motor_size / (self.dt_ms * 1e-3)
         self.motor.mul_(self.motor_keep).add_(m * (1.0 - self.motor_keep))
@@ -76,13 +143,21 @@ class SpeechQueue:
         self.s.mul_(self.s_keep).add_(loud * (1.0 - self.s_keep))
         s_now = torch.maximum(self.s, loud)
 
+        if self.ach is not None:
+            # Граница события (провал ACh, read: 3 с между предложениями): план гаснет — стойкая активность рабочей
+            # памяти держится на мускариновом CAN-токе, как у EC III (Jochems & Yoshida 2015; ec3_persistent.py).
+            # Без этого план прошлого предложения давил новое: «собака» 1.87 против 4.9 у первого, градиент
+            # переворачивался (runs/order_trace_qr2_s1.log). Одно гашение сверху проигрывало самовозбуждению (рост
+            # ~1.7% за шаг против 0.5%, runs/order_trace_qr4_s1.log) — при провале ACh снята и сама самоподдержка.
+            self.p.mul_(1.0 - (1.0 - self.ach) * (self.dt_ms / self.FLUSH_TAU_MS))
+        hold = self.ach if self.ach is not None else 1.0    # самоподдержка плана (CAN) — только при ACh
         p, c, B = self.p, self.c, self.B
         k = self.k / self.SUB
         for _ in range(self.SUB):
             fp = (p - 0.01).clamp(min=0.0)
             fc = c.clamp(min=0.0) ** 2
-            dp = -self.A_P * p + (B - p) * (fp + 0.4 * u) - p * (fp.sum() - fp + 10.0 * (c - 3.0).clamp(min=0.0) ** 2)
-            dc = -self.A_C * c + (B - c) * ((p - 0.51).clamp(min=0.0) + fc) - c * (fc.sum() - fc + 15.0 * s_now)
+            dp = -self.A_P * p + (B - p) * (fp * hold + 0.4 * u) - p * (fp.sum() - fp + 10.0 * (c - 3.0).clamp(min=0.0) ** 2)
+            dc = -self.A_C * c + (B - c) * ((p - 0.51).clamp(min=0.0) * gate + fc) - c * (fc.sum() - fc + 15.0 * s_now)
             p.add_(k * dp).clamp_(0.0, B)
             c.add_(k * dc).clamp_(0.0, B)
         # Наружу — только победитель (c > 3, где он уже стирает своё место в плане): у авторов выбор порогово
@@ -91,11 +166,58 @@ class SpeechQueue:
         return self.rest_hz + self.OUT_HZ * (c - self.WIN).clamp(min=0.0) / (B - self.WIN)
 
 
-def attach(brain) -> None:
+def memory_groups(brain) -> list[torch.Tensor] | None:
+    """Ансамбли слов CA3 (Ecker или память пар) — номера клеток мозга; None, если памяти слов нет."""
+
+    ca3 = brain.circuits.get("ca3")
+    words = getattr(ca3, "words", None)
+    if words is None:
+        return None
+    return [m + ca3.first for m in words.members]
+
+
+def boundary_ach(brain) -> torch.Tensor | None:
+    """Тензор ACh границы события у памяти слов (CA3 Ecker с удержанием EC III) или None."""
+
+    words = getattr(brain.circuits.get("ca3"), "words", None)
+    return getattr(words, "ach_gate", None)
+
+
+def attach(brain, recall: bool = False) -> None:
     """Включить очередь у собранного (загруженного) мозга: клеток не прибавляет, шаг пересобирается."""
 
     from brain.lkd_memory import word_tiles
 
     brain.cfg.speech_queue = True
-    brain.circuits["bg_pfc"].enable_queue(word_tiles(brain, "L23", area="motor"))
+    brain.cfg.speech_queue_recall = recall
+    z = brain.circuits["bg_pfc"]
+    z.enable_queue(word_tiles(brain, "L23", area="motor"), memory_groups(brain), word_tiles(brain, "L4"))
+    z.queue.recall = recall
+    z.queue.ach = boundary_ach(brain)
     brain.recompile()
+
+
+def teach(life, pairs: list[tuple[str, str]], times: int, log=None) -> None:
+    """Выучить только рисунок очереди (outstar CA3 → план) чтением пар: слова по очереди, как WordsLife.read, граница
+    события 3 с (провал ACh); прочий мозг без пластичности — поверх обученного (мозг уже знает пары)."""
+
+    z = life.brain.circuits["bg_pfc"]
+    q = z.queue
+    q.encode_override = True
+    try:
+        for _ in range(times):
+            for x, y in pairs:
+                life._hear(life.vocab.index(x))
+                life._hear(life.vocab.index(y))
+                if q.ach is not None:
+                    q.ach.fill_(0.0)
+                life._observe(life.BOUNDARY_MS)
+                if q.ach is not None:
+                    q.ach.fill_(1.0)
+    finally:
+        q.encode_override = None
+    if log is not None:
+        for x, y in pairs:
+            ix, iy = life.vocab.index(x), life.vocab.index(y)
+            log(f"рисунок очереди: {x} → [{float(q.w[ix, ix]):.2f} {float(q.w[ix, iy]):.2f}], "
+                f"{y} → [{float(q.w[iy, ix]):.2f} {float(q.w[iy, iy]):.2f}]")

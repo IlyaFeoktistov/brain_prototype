@@ -7,7 +7,7 @@
 веха «с одного раза» учит копию в памяти (файл мозга не меняется).
 
     PYTHONPATH=. .venv/bin/python tools/age_exam.py brain=чат-по-очереди.pt [pairs=кошка:мяукает,собака:лает]
-        [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop]
+        [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2]]
 """
 
 from __future__ import annotations
@@ -37,12 +37,17 @@ def main(o: dict) -> None:
     if o.get("queue") == "1":
         from brain.speech_queue import attach
 
-        attach(mind.brain)                                 # очередь речи GODIVA (cfg.speech_queue)
+        attach(mind.brain, recall=o.get("recall") == "1")  # очередь речи GODIVA (cfg.speech_queue[_recall])
     life = WordsLife(mind)
     pairs = [tuple(p.split(":")) for p in o.get("pairs", "кошка:мяукает,собака:лает").split(",")]
     asks = int(o.get("asks", 2))
     for _ in range(30):
         life.live(100.0)                                   # 3 с тишины после загрузки: фон прибора
+    if int(o.get("teach", 0)):
+        # Рисунок очереди (cfg.speech_queue_recall) учится чтением тех же пар, прочий мозг не учится.
+        from brain.speech_queue import teach
+
+        teach(life, pairs, int(o["teach"]), log=lambda m: print(m, flush=True))
 
     log, any_word, partner, ordered, both = [], 0, 0, 0, 0
     produced: set[str] = set()

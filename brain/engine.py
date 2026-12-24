@@ -3241,7 +3241,13 @@ class SpikingBrain:
                     print(f"BG: вход C1 канала — кора / гиппокамп {c.cortex_k['C1']} клеток", flush=True)
                 if tiles is not None and getattr(self.cfg, "speech_queue", False) and "motor" in self.areas:
                     # Очередь речи GODIVA между плитками и каналами (brain/speech_queue.py).
-                    c.enable_queue(word_tiles(self, "L23", area="motor"))
+                    from brain.speech_queue import memory_groups
+
+                    c.enable_queue(word_tiles(self, "L23", area="motor"), memory_groups(self), word_tiles(self, "L4"))
+                    c.queue.recall = bool(getattr(self.cfg, "speech_queue_recall", False))
+                    from brain.speech_queue import boundary_ach
+
+                    c.queue.ach = boundary_ach(self)
             else:
                 c = circuit.TypedCircuit(net, area, self.cfg.dt_ms, self.device, self.generator,
                                          compact, capacity=self.cfg.event_capacity)
@@ -4314,9 +4320,14 @@ class SpikingBrain:
             # learn_only (набор имён зон) — учится только новое поверх загруженного обученного (Mind.load_extended).
             if getattr(c, "follow_brain", False):
                 c.learning = self.plasticity and (learn_only is None or name in learn_only)
+            q = getattr(c, "queue", None)
+            if q is not None:
+                # Очередь речи: запись при пластичности мозга (чтение), вспоминание — в чате (brain/speech_queue.py).
+                q.encoding = self.plasticity if q.encode_override is None else bool(q.encode_override)
 
         key = (self.plasticity, self.dc_on, self.us_on, self.teach_on,
-               tuple(bool(getattr(c, "learning", False)) for c in self.circuits.values()))
+               tuple(bool(getattr(c, "learning", False)) for c in self.circuits.values()),
+               tuple(bool(getattr(getattr(c, "queue", None), "encoding", False)) for c in self.circuits.values()))
 
         if use_graph and key not in self._graphs:
             self._graphs[key] = self._capture(self.plasticity)

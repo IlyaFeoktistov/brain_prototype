@@ -32,7 +32,7 @@ def main(o: dict) -> None:
     if o.get("queue") == "1":
         from brain.speech_queue import attach
 
-        attach(mind.brain)                                 # очередь речи GODIVA (cfg.speech_queue)
+        attach(mind.brain, recall=o.get("recall") == "1")  # очередь речи GODIVA (cfg.speech_queue[_recall])
     b = mind.brain
     life = WordsLife(mind)
     mouth = life.murmur.mouth
@@ -64,6 +64,7 @@ def main(o: dict) -> None:
         q = zb.queue
         if q is not None:
             trace[-1]["qp"], trace[-1]["qc"] = q.p.tolist(), q.c.tolist()
+            trace[-1]["hip"] = (q.mem_hz.tolist() + [0.0] * n_ch)[:n_ch] if q.mem_cells is not None else [0.0] * n_ch
         pop_tr.append({q: float(rates[i].mean()) for q, i in pops.items()})
         pop_tr[-1]["d1"] = [float(rates[i].mean()) for i in d1_idx]
 
@@ -71,6 +72,41 @@ def main(o: dict) -> None:
     for _ in range(30):
         life.live(100.0)
     pairs = [tuple(p.split(":")) for p in o.get("pairs", "кошка:мяукает,собака:лает").split(",")]
+    if int(o.get("teach", 0)) and zb.queue is not None:
+        # Учить только рисунок очереди (outstar CA3 → план): слова пар по очереди, как при чтении, граница 3 с;
+        # остальной мозг без пластичности.
+        zb.queue.encode_override = True
+        for _ in range(int(o["teach"])):
+            for x, y in pairs:
+                ix, iy = life.vocab.index(x), life.vocab.index(y)
+                q = zb.queue
+                life._hear(ix)
+                top = sorted(range(n_ch), key=lambda w: -float(q.p[w]))[:4]
+                print("    после 1-го, план (верх 4): " + ", ".join(
+                    f"{life.vocab[w] if w < len(life.vocab) else w} {float(q.p[w]):.2f}" for w in top)
+                      + "; L4 (верх 4): " + ", ".join(f"{life.vocab[w] if w < len(life.vocab) else w} "
+                      f"{float(q.l4_hz[w]):.0f}" for w in sorted(range(n_ch), key=lambda w: -float(q.l4_hz[w]))[:4]),
+                      flush=True)
+                p1 = (float(q.p[ix]), float(q.p[iy]), float(q.l4_hz[ix]) if q.l4_cells is not None else 0.0)
+                life._hear(iy)
+                p2 = (float(q.p[ix]), float(q.p[iy]), float(q.mem_hz[ix]), float(q.mem_hz[iy]))
+                top = sorted(range(n_ch), key=lambda w: -float(q.p[w]))[:4]
+                print("    план целиком (верх 4): " + ", ".join(
+                    f"{life.vocab[w] if w < len(life.vocab) else w} {float(q.p[w]):.2f}" for w in top), flush=True)
+                print(f"  запись {x} {y}: план после 1-го [{p1[0]:.2f} {p1[1]:.2f}] (L4 {p1[2]:.0f} Гц), после 2-го "
+                      f"[{p2[0]:.2f} {p2[1]:.2f}], CA3 групп {p2[2]:.1f}/{p2[3]:.1f} Гц", flush=True)
+                ach = zb.queue.ach
+                if ach is not None:
+                    ach.fill_(0.0)                     # граница события, как в WordsLife.read
+                life._observe(life.BOUNDARY_MS)
+                if ach is not None:
+                    ach.fill_(1.0)
+        zb.queue.encode_override = None
+        w = zb.queue.w
+        for x, y in pairs:
+            ix, iy = life.vocab.index(x), life.vocab.index(y)
+            print(f"рисунок очереди: {x} → план [{x} {float(w[ix, ix]):.2f}, {y} {float(w[ix, iy]):.2f}]; "
+                  f"{y} → план [{x} {float(w[iy, ix]):.2f}, {y} {float(w[iy, iy]):.2f}]", flush=True)
     print(f"каналов {n_ch}, SNr {n_snr} (~{n_snr // n_ch}/канал), таламус {n_th}, плитка моторной {len(mt[0])};"
           f" e-prop {'есть' if ep is not None else 'нет'}", flush=True)
     rest_hz = {k: torch.tensor([r[k] for r in trace]).mean(0) for k in ("cx", "snr", "th", "mot")}
@@ -105,8 +141,8 @@ def main(o: dict) -> None:
                         f"{nm[w]} {cx_[w]:.0f}/{d1_[w]:.0f}/{sn_[w]:.0f}" for w in range(n_ch)), flush=True)
                 for q in pops:
                     print(f"   BG {q:4s}: " + " ".join(f"{r[q]:4.0f}" for r in pop_tr[::2]), flush=True)
-                for k in ("cx", "qp", "qc", "snr", "th", "mot", "hz") if zb.queue is not None else ("cx", "snr", "th", "mot", "hz"):
-                    s = lambda w: " ".join(f"{r[k][w]:4.1f}" if k[0] == "q" else f"{r[k][w]:4.0f}" for r in trace[::2])
+                for k in ("cx", "hip", "qp", "qc", "snr", "th", "mot", "hz") if zb.queue is not None else ("cx", "snr", "th", "mot", "hz"):
+                    s = lambda w: " ".join(f"{r[k][w]:4.1f}" if k[0] in "qh" else f"{r[k][w]:4.0f}" for r in trace[::2])
                     print(f"   {k:3s} {a:8s}: {s(wa)}\n   {k:3s} {p:8s}: {s(wp)}", flush=True)
     if o.get("plot", "runs/order_trace.png"):
         import matplotlib

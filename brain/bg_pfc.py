@@ -377,6 +377,8 @@ class LindahlZone:
             out["channel_gain"] = self.channel_gain.clone()
         for p, r in self.stde.items():
             out.update({f"stde_{p}_{k}": getattr(r, k).clone() for k in Stde.STATE})
+        if self.queue is not None:
+            out.update({f"queue_{k}": v for k, v in self.queue.state_dict().items()})
         return out
 
     def load_state_dict(self, state: dict) -> None:
@@ -393,6 +395,8 @@ class LindahlZone:
             self.hip_frac.copy_(state["hip_frac"])
             if "channel_gain" in state:
                 self.channel_gain.copy_(state["channel_gain"])
+        if self.queue is not None and "queue_w" in state:
+            self.queue.load_state_dict({k[6:]: v for k, v in state.items() if k.startswith("queue_")})
         if "da" in state:
             self.da.copy_(state["da"])
             self.s_pre.copy_(state["s_pre"])
@@ -476,14 +480,16 @@ class LindahlZone:
     SCALE_STEP = 0.5
     SCALE_RANGE = (0.25, 4.0)
 
-    def enable_queue(self, motor_tiles: list[torch.Tensor]) -> None:
+    def enable_queue(self, motor_tiles: list[torch.Tensor], mem_groups: list[torch.Tensor] | None = None,
+                     l4_tiles: list[torch.Tensor] | None = None) -> None:
         """Очередь речи GODIVA между плитками и каналами (cfg.speech_queue, brain/speech_queue.py)."""
 
         from brain.speech_queue import SpeechQueue
 
         if not self.channel_rate:
             raise ValueError("очередь речи — только при каналах-словах с входом по частоте (bg_words, bg_channel_rate)")
-        self.queue = SpeechQueue(self.tile_frac.numel(), motor_tiles, self.dt, self.cortex_rest_hz, self.device)
+        self.queue = SpeechQueue(self.tile_frac.numel(), motor_tiles, self.dt, self.cortex_rest_hz, self.device,
+                                 mem_groups, l4_tiles)
 
     def homeostasis_update(self, rates: torch.Tensor, strength: float = 1.0) -> None:
         """Масштабирование синапсов кора → MSN канала по средним частотам окон (rates — средние мозга, Гц)."""

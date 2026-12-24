@@ -65,6 +65,14 @@ class SpeechQueue:
     WM_HELD_HZ, WM_FULL_HZ = 5.0, 25.0        # [стык] фон E_k ~0.4, удерживаемое 20–37 Гц
     WM_GAIN = 1.0                             # [стык, подбор] вход плана — как у вызванной памяти (~1)
     WM_ERASE_PA = 400.0
+    # Ворота хода: план высказывания набирается, пока звучит реплика собеседника, и сразу после неё — в разговоре
+    # ответ планируется ещё во время чужой реплики, пауза между репликами ~200 мс (Levinson & Torreira 2015,
+    # https://doi.org/10.3389/fpsyg.2015.00731; Stivers et al. 2009, https://doi.org/10.1073/pnas.0903616106, 10 языков).
+    # Без ворот план (самовозбуждение 5p против распада 0.1p) набирался из любой спонтанной вспышки ансамбля CA3 после
+    # сказанного — рот болтал и цеплял чужую пару (runs/age_wm1b_s1.log: «кошка» → кошка мяукает собака).
+    # След ворот — как след «сказано»; открыты, пока след выше TURN_THR (~0.7 с после конца слова) [стык, оценка].
+    TURN_TAU_MS = 300.0
+    TURN_THR = 0.1
     SUB = 4                          # подшаги Эйлера на шаг мозга (шаг 0.5 мс = 0.0033 единицы; стенд — 0.001)
     MOUTH_TAU_MS, ON_HZ, FULL_HZ = 500.0, 10.0, 15.0    # как brain/body.Mouth
 
@@ -100,6 +108,8 @@ class SpeechQueue:
         self.recall = False              # cfg.speech_queue_recall: вход плана при вспоминании — от CA3 по w
         self.encoding = False            # запись (чтение) — движок ставит = мозг.plasticity; encode_override — опыт
         self.encode_override = None
+        self.turn = torch.zeros((), dtype=torch.float64, device=device)    # след реплики собеседника (ворота хода)
+        self.turn_keep = math.exp(-dt_ms / self.TURN_TAU_MS)
         self.k = dt_ms / self.UNIT_MS
         self.motor_keep = math.exp(-dt_ms / self.MOUTH_TAU_MS)
         self.s_keep = math.exp(-dt_ms / self.SUPP_TAU_MS)
@@ -115,6 +125,11 @@ class SpeechQueue:
         self.wm_in = torch.tensor([a.index(x) for x in self.WM_AREAS_IN], device=self.p.device)
         self.wm_out = torch.tensor([a.index(x) for x in self.WM_AREAS_OUT], device=self.p.device)
         self.wm_held = torch.zeros(n, dtype=torch.float64, device=self.p.device)
+
+    def _turn_gate(self) -> torch.Tensor | float:
+        if self.l4_cells is None:
+            return 1.0
+        return ((self.turn - self.TURN_THR) / (1.0 - self.TURN_THR)).clamp(0.0, 1.0)
 
     def state_dict(self) -> dict:
         return {k: getattr(self, k).clone() for k in ("p", "c", "s", "motor", "w")}
@@ -143,6 +158,15 @@ class SpeechQueue:
                                                          .to(torch.float64)) / self.l4_size / (self.dt_ms * 1e-3)
             self.l4_hz.mul_(self.mem_keep if self.mem_cells is not None else 0.99).add_(
                 lh * (1.0 - (self.mem_keep if self.mem_cells is not None else 0.99)))
+        m = torch.zeros_like(self.motor).index_add_(0, self.motor_of, spikes.index_select(0, self.motor_cells)
+                                                     .to(torch.float64)) / self.motor_size / (self.dt_ms * 1e-3)
+        self.motor.mul_(self.motor_keep).add_(m * (1.0 - self.motor_keep))
+        loud = ((self.motor - self.ON_HZ) / (self.FULL_HZ - self.ON_HZ)).clamp(0.0, 1.0)
+        self.s.mul_(self.s_keep).add_(loud * (1.0 - self.s_keep))
+        s_now = torch.maximum(self.s, loud)
+        if self.l4_cells is not None:
+            heard_now = (((self.l4_hz - self.L4_THR_HZ) / self.L4_SCALE_HZ).clamp(0.0, 1.0) * (1.0 - s_now)).max()
+            self.turn.copy_(torch.maximum(self.turn * self.turn_keep, heard_now))
         gate = 1.0
         if self.recall and a is not None:
             if self.encoding:
@@ -158,16 +182,11 @@ class SpeechQueue:
                 gate = 0.0
                 self.w.add_((self.dt_ms / self.LEARN_TAU_MS) * a[:, None] * (self.p[None, :] / self.B - self.w))
             else:
-                # Вспоминание: вход плана — только от памяти, вызванной словом (ансамбли CA3 × выученный рисунок).
-                u = self.REC_GAIN * (a[None, :] @ self.w)[0]
+                # Вспоминание: вход плана — только от памяти, вызванной словом (ансамбли CA3 × выученный рисунок), и
+                # только в ворота хода (реплика собеседника и ~0.7 с после; свой голос ворота не открывает).
+                u = self.REC_GAIN * (a[None, :] @ self.w)[0] * self._turn_gate()
         elif a is not None:
             u = u + a
-        m = torch.zeros_like(self.motor).index_add_(0, self.motor_of, spikes.index_select(0, self.motor_cells)
-                                                     .to(torch.float64)) / self.motor_size / (self.dt_ms * 1e-3)
-        self.motor.mul_(self.motor_keep).add_(m * (1.0 - self.motor_keep))
-        loud = ((self.motor - self.ON_HZ) / (self.FULL_HZ - self.ON_HZ)).clamp(0.0, 1.0)
-        self.s.mul_(self.s_keep).add_(loud * (1.0 - self.s_keep))
-        s_now = torch.maximum(self.s, loud)
 
         if self.wm is not None and self.l4_cells is not None:
             wm = self.wm

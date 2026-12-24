@@ -21,7 +21,7 @@ from collections import Counter
 
 import torch
 
-from brain.cogninest_net import AREAS, N_AREA, CogniNet
+from brain.cogninest_net import AREAS, CogniNet
 
 REF = "/home/ifeoktistov/.brain/cogninest_ref/net{}.npz"
 AUTHORS_NET10 = {  # audi_10_presentations.csv, среднее по 12 словам
@@ -60,7 +60,7 @@ def test(net: CogniNet, reps: int, log=print) -> dict:
                     c += 0.5
             cells = torch.cat([n for t, n in rec if 4 < t < 25]).unique().tolist() if rec else []
             for k in cells:
-                seen.setdefault((p, k // N_AREA), Counter())[k] += 1
+                seen.setdefault((p, k // net.na), Counter())[k] += 1
     out = {}
     for th in (0, 1, 5, 9):
         out[th] = " ".join(f"{a}:{sum(sum(1 for v in seen.get((p, i), {}).values() if v > th) for p in range(len(aud))) / len(aud):.1f}"
@@ -76,14 +76,14 @@ def train(net: CogniNet, reps: int, log=print) -> None:
     pt = net.patterns
     n = len(pt["auditory"])
     count = [0] * n
-    rnd = random.Random(12)
+    rnd = random.Random(12 + net.t)          # при учёбе частями — новый порядок у каждой части
     while any(c < reps for c in count):
         p = rnd.randrange(n)
         if count[p] >= reps:
             continue
         count[p] += 1
         net.stim_off()
-        noise = sorted(rnd.sample(range(N_AREA), 19))
+        noise = sorted(rnd.sample(range(net.na), net.PATTERN))
         if p + 1 <= n / 2:
             net.stim("V1", pt["visual"][p]); net.stim("M1_L", noise)
         else:

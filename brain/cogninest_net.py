@@ -44,20 +44,46 @@ class CogniNet:
     PG_HZ = 10.0
     THETA_PRE, THETA_PLUS, THETA_MINUS, DELTA, W_MAX, W_MIN = 0.05, 0.15, 0.11, 0.0006, 0.225, 1e-8
 
-    def __init__(self, ref: str | None = None, device="cuda", seed: int = 12, dtype=torch.float32):
+    # Проводка (area.py, network_building.py): внутри зоны E→E p 0.15·g(σ 3.2), между зонами 0.13·g(σ 9) в своей
+    # системе и 0.065 между системами, маска 19×19, края замкнуты; вес E→E ~ U(0.01, 0.1); E→I маска 5×5, p 1,
+    # вес 0.295·g(σ 1.42); g(d) = exp(−d²/2σ²) без нормировки (nest.spatial_distributions.gaussian2D).
+    WITHIN = [("V1", "TO"), ("V1", "AT"), ("TO", "AT"), ("PF_L", "PM_L"), ("PF_L", "M1_L"), ("PM_L", "M1_L"),
+              ("A1", "AB"), ("A1", "PB"), ("AB", "PB"), ("PF_i", "PM_i"), ("PF_i", "M1_i"), ("PM_i", "M1_i")]
+    CROSS = [("AT", "PF_L"), ("AT", "PB"), ("AT", "PF_i"), ("PF_L", "PB"), ("PF_L", "PF_i"), ("PB", "PF_i"),
+             ("TO", "PF_L"), ("AT", "PM_L"), ("AB", "PF_i"), ("PB", "PM_i")]
+    K_AREA, SIG_AREA, K_WITHIN, K_CROSS, SIG_BETWEEN, MASK = 0.15, 3.2, 0.13, 0.065, 9.0, 9
+    W0 = (0.01, 0.1)
+    EI_W, EI_SIG, EI_MASK = 0.295, 1.42, 2
+    PATTERN = 19
+
+    def __init__(self, ref: str | None = None, device="cuda", seed: int = 12, dtype=torch.float32,
+                 side: int = SIDE, n_words: int = 12, overlap: bool = False, scale_density: bool = False):
+        # scale_density — лист больше авторского с той же плотностью кода [стык, не у авторов]: рисунок слова — та же
+        # доля зоны (19 / 625), общая тормозная — средняя частота зоны (вход × 625 / клеток), иначе на большом листе
+        # рисунок вчетверо реже (вход клетки от рисунка ~0.2 вместо ~0.8) и торможение вчетверо сильнее.
+        self.overlap = overlap
+        self.scale_density = scale_density
         self.dev, self.dtype = torch.device(device), dtype
         self.gen = torch.Generator(device=self.dev).manual_seed(seed)
-        self.n = len(AREAS) * N_AREA
+        self.glob_in = 1.0
         if ref is None:
-            raise NotImplementedError("процедурная проводка — следующим шагом; сейчас только из сохранения авторов")
-        self._load(ref)
+            self.side, self.na = side, side * side
+            if scale_density:
+                self.PATTERN = round(19 * self.na / N_AREA)
+                self.glob_in = N_AREA / self.na
+            self.n = len(AREAS) * self.na
+            self._build(seed, n_words)
+        else:
+            self.side, self.na = SIDE, N_AREA
+            self.n = len(AREAS) * N_AREA
+            self._load(ref)
         h = self.DT
         self.pv, self.pa, self.pe = math.exp(-h / self.TAU_M), math.exp(-h / self.TAU_ADAPT), math.exp(-h / self.TAU_E)
         self.pi, self.pg = math.exp(-h / self.TAU_INH), math.exp(-h / self.TAU_GLOB)
         ext = torch.zeros(self.n, dtype=torch.bool, device=self.dev)
         for a in EXTERNAL:
             i = AREAS.index(a)
-            ext[i * N_AREA:(i + 1) * N_AREA] = True
+            ext[i * self.na:(i + 1) * self.na] = True
         self.p_pg = ext.to(dtype) * (self.PG_HZ * h * 1e-3)
         self.I_e = torch.zeros(self.n, dtype=dtype, device=self.dev)
         self.learn = True
@@ -102,6 +128,70 @@ class CogniNet:
         self.patterns = {k: torch.as_tensor(d[f"pattern_{k}"], device=self.dev)
                          for k in ("motor", "visual", "auditory", "articulatory")}
 
+    def _build(self, seed: int, n_words: int) -> None:
+        """Проводка по правилам авторов на листе side × side (клетка i — (i // side, i % side))."""
+
+        S, na, dev = self.side, self.na, self.dev
+        g = torch.Generator(device=dev).manual_seed(seed + 1)
+        r = torch.arange(-self.MASK, self.MASK + 1, device=dev)
+        dx, dy = torch.meshgrid(r, r, indexing="ij")
+        dx, dy = dx.flatten(), dy.flatten()
+        d2 = (dx * dx + dy * dy).to(torch.float64)
+        cell = torch.arange(na, device=dev)
+        cx, cy = cell // S, cell % S
+
+        def sources(off_x, off_y):
+            return (((cx[:, None] + off_x[None, :]) % S) * S + (cy[:, None] + off_y[None, :]) % S)   # [цель, смещение]
+
+        src_all = sources(dx, dy)
+        pre, post, w = [], [], []
+
+        def connect(a_src: int, a_dst: int, k: float, sig: float) -> None:
+            p = k * torch.exp(-d2 / (2 * sig * sig))
+            hit = torch.rand(na, len(p), generator=g, device=dev, dtype=torch.float64) < p[None, :]
+            t_idx, o_idx = hit.nonzero(as_tuple=True)
+            pre.append(src_all[t_idx, o_idx] + a_src * na)
+            post.append(t_idx + a_dst * na)
+            w.append(torch.empty(len(t_idx), device=dev, dtype=torch.float64).uniform_(*self.W0, generator=g))
+
+        idx = {a: i for i, a in enumerate(AREAS)}
+        for a in AREAS:
+            connect(idx[a], idx[a], self.K_AREA, self.SIG_AREA)
+        for x, y in self.CROSS:
+            connect(idx[x], idx[y], self.K_CROSS, self.SIG_BETWEEN)
+            connect(idx[y], idx[x], self.K_CROSS, self.SIG_BETWEEN)
+        for x, y in self.WITHIN:
+            connect(idx[x], idx[y], self.K_WITHIN, self.SIG_BETWEEN)
+            connect(idx[y], idx[x], self.K_WITHIN, self.SIG_BETWEEN)
+        self.ee_pre, self.ee_post = torch.cat(pre), torch.cat(post)
+        self.ee_w = torch.cat(w).to(self.dtype)
+        # E → I: своя I в центре маски 5×5, вес по расстоянию.
+        q = torch.arange(-self.EI_MASK, self.EI_MASK + 1, device=dev)
+        qx, qy = torch.meshgrid(q, q, indexing="ij")
+        qx, qy = qx.flatten(), qy.flatten()
+        ew = self.EI_W * torch.exp(-(qx * qx + qy * qy).to(torch.float64) / (2 * self.EI_SIG ** 2))
+        src = sources(qx, qy)
+        pre_i, post_i, w_i = [], [], []
+        for a in range(len(AREAS)):
+            pre_i.append(src.flatten() + a * na)
+            post_i.append(cell.repeat_interleave(len(qx)) + a * na)
+            w_i.append(ew.repeat(na))
+        self.ei_pre, self.ei_post = torch.cat(pre_i), torch.cat(post_i)
+        self.ei_w = torch.cat(w_i).to(self.dtype)
+        # Рисунки слов (create_pattern.py): по 19 клеток без перекрытий в каждой из 4 внешних зон.
+        # overlap — рисунки слов независимы (случайные 19 клеток, перекрытия случайны): так помещается больше слов, чем
+        # 625 / 19; у авторов без перекрытий.
+        if n_words * self.PATTERN > na and not self.overlap:
+            raise ValueError(f"{n_words} слов × {self.PATTERN} > {na} клеток зоны")
+        self.patterns = {}
+        for k in ("motor", "visual", "auditory", "articulatory"):
+            if self.overlap:
+                self.patterns[k] = torch.stack([torch.randperm(na, generator=g, device=dev)[:self.PATTERN]
+                                                for _ in range(n_words)]).sort(1).values
+            else:
+                perm = torch.randperm(na, generator=g, device=dev)
+                self.patterns[k] = perm[:n_words * self.PATTERN].view(n_words, self.PATTERN).sort(1).values
+
     def reset(self) -> None:
         z = lambda: torch.zeros(self.n, dtype=self.dtype, device=self.dev)
         self.V, self.om, self.om_e, self.Vi = z(), z(), z(), z()
@@ -121,7 +211,7 @@ class CogniNet:
         slot = self.t % 2
         I_exc = self.buf_e[slot] + self.in_pg
         self.buf_e[slot].zero_()
-        I_inh = -self.S_INH * self.inh_out - self.S_GLOB * self.glob_out.repeat_interleave(N_AREA)
+        I_inh = -self.S_INH * self.inh_out - self.S_GLOB * self.glob_out.repeat_interleave(self.na)
         noise = self.K2 * (torch.rand(self.n, generator=self.gen, device=self.dev, dtype=self.dtype) - 0.5)
         I_tot = self.K1 * (I_exc * self.JEXC + I_inh + noise + self.I_e)
         self.V.mul_(self.pv).add_((1.0 - self.pv) * I_tot)
@@ -146,7 +236,7 @@ class CogniNet:
         sp = phf.index_select(0, self.ee_pre) * self.ee_w
         self.buf_e[slot].index_add_(0, self.ee_post, sp)      # прочитается через 2 шага (слот повторится)
         self.in_i = torch.zeros_like(self.in_i).index_add_(0, self.ei_post, phf.index_select(0, self.ei_pre) * self.ei_w)
-        self.in_g = phf.view(len(AREAS), N_AREA).sum(1)
+        self.in_g = phf.view(len(AREAS), self.na).sum(1) * self.glob_in
         self.in_pg = (torch.rand(self.n, generator=self.gen, device=self.dev, dtype=self.dtype) < self.p_pg).to(self.dtype)
         self.spk = phi
         self.t += 1
@@ -155,9 +245,9 @@ class CogniNet:
     def stim(self, area: str, cells: torch.Tensor | list[int] | None, amp: float = 500.0) -> None:
         a = AREAS.index(area)
         if cells is None:
-            self.I_e[a * N_AREA:(a + 1) * N_AREA] = 0.0
+            self.I_e[a * self.na:(a + 1) * self.na] = 0.0
             return
-        idx = torch.as_tensor(cells, device=self.dev).long() + a * N_AREA
+        idx = torch.as_tensor(cells, device=self.dev).long() + a * self.na
         self.I_e[idx] = amp
 
     def stim_off(self) -> None:

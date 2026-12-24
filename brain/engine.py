@@ -3248,6 +3248,8 @@ class SpikingBrain:
                     from brain.speech_queue import boundary_ach
 
                     c.queue.ach = boundary_ach(self)
+                    if getattr(self.cfg, "speech_wm", False):
+                        c.queue.enable_wm()
             else:
                 c = circuit.TypedCircuit(net, area, self.cfg.dt_ms, self.device, self.generator,
                                          compact, capacity=self.cfg.event_capacity)

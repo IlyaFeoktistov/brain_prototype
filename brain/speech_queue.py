@@ -52,6 +52,19 @@ class SpeechQueue:
     FLUSH_TAU_MS = 100.0             # гашение плана на границе [оценка: стойкая стрельба гаснет за доли секунды]
     LEARN_TAU_MS = 1000.0
     REC_GAIN = 2.0
+    # Рабочая память темы (cfg.speech_wm, brain/froudist_wm.py — Froudist-Walsh 2021, K слов): услышанное слово (L4
+    # плитки, как вход плана при записи) — ток в дендрит E_k зон STP (верхняя височная — ближе всех к слуху среди 40 зон
+    # модели), до WM_IN_PA (стимул авторов 100 пА); удерживаемое (E_k лобных зон) — вход плана при вспоминании, только
+    # пока звучит реплика собеседника (ворота — L4 любого слова): на обращение мозг отвечает темой, сам не болтает.
+    # Стирание — на границе события (провал ACh): импульс WM_ERASE_PA на PV всех зон (стенд runs/tmp/fw_erase.py:
+    # 400 пА × 200 мс гасит удерживаемое 29.5 → 0.6 Гц, 100–200 пА — нет; стирание общим импульсом — Compte et al. 2000,
+    # https://doi.org/10.1093/cercor/10.9.910).
+    WM_AREAS_IN = ("STPc", "STPi", "STPr")
+    WM_AREAS_OUT = ("46d", "9/46d", "9/46v", "8B", "9", "F5", "45A", "24c")
+    WM_IN_PA = 100.0
+    WM_HELD_HZ, WM_FULL_HZ = 5.0, 25.0        # [стык] фон E_k ~0.4, удерживаемое 20–37 Гц
+    WM_GAIN = 1.0                             # [стык, подбор] вход плана — как у вызванной памяти (~1)
+    WM_ERASE_PA = 400.0
     SUB = 4                          # подшаги Эйлера на шаг мозга (шаг 0.5 мс = 0.0033 единицы; стенд — 0.001)
     MOUTH_TAU_MS, ON_HZ, FULL_HZ = 500.0, 10.0, 15.0    # как brain/body.Mouth
 
@@ -82,6 +95,7 @@ class SpeechQueue:
             self.l4_size = ls.to(device, torch.float64)
             self.l4_hz = torch.zeros(len(l4_tiles), dtype=torch.float64, device=device)
         self.w = torch.zeros(n_ch, n_ch, dtype=torch.float64, device=device)   # CA3 слова → план (outstar)
+        self.wm = None                   # рабочая память темы (cfg.speech_wm) — enable_wm
         self.ach = None                  # ACh границы события (CA3 Ecker words.ach_gate: 0 — граница) — attach
         self.recall = False              # cfg.speech_queue_recall: вход плана при вспоминании — от CA3 по w
         self.encoding = False            # запись (чтение) — движок ставит = мозг.plasticity; encode_override — опыт
@@ -89,6 +103,18 @@ class SpeechQueue:
         self.k = dt_ms / self.UNIT_MS
         self.motor_keep = math.exp(-dt_ms / self.MOUTH_TAU_MS)
         self.s_keep = math.exp(-dt_ms / self.SUPP_TAU_MS)
+
+    def enable_wm(self) -> None:
+        from brain.froudist_wm import FroudistWM
+
+        n = self.p.numel()
+        self.wm = FroudistWM(K=n, B=1, device=self.p.device, dtype=torch.float32)
+        if abs(self.wm.dt_s * 1e3 - self.dt_ms) > 1e-9:
+            raise ValueError(f"рабочая память: шаг {self.wm.dt_s * 1e3} мс, у мозга {self.dt_ms}")
+        a = self.wm.areas
+        self.wm_in = torch.tensor([a.index(x) for x in self.WM_AREAS_IN], device=self.p.device)
+        self.wm_out = torch.tensor([a.index(x) for x in self.WM_AREAS_OUT], device=self.p.device)
+        self.wm_held = torch.zeros(n, dtype=torch.float64, device=self.p.device)
 
     def state_dict(self) -> dict:
         return {k: getattr(self, k).clone() for k in ("p", "c", "s", "motor", "w")}
@@ -143,6 +169,23 @@ class SpeechQueue:
         self.s.mul_(self.s_keep).add_(loud * (1.0 - self.s_keep))
         s_now = torch.maximum(self.s, loud)
 
+        if self.wm is not None and self.l4_cells is not None:
+            wm = self.wm
+            # Свой голос в тему не идёт: во время собственной речи слуховая кора подавляет ответ на свой голос
+            # (Eliades & Wang 2008, https://doi.org/10.1038/nature06910, мартышки) — вход слова гасится, пока рот его
+            # говорит (s_now: громкость рта со следом «сказано»).
+            drive = (((self.l4_hz - self.L4_THR_HZ) / self.L4_SCALE_HZ).clamp(0.0, 1.0) * (1.0 - s_now)).float()
+            wm.I_ext.zero_()
+            wm.I_ext[0, self.wm_in, wm.K:2 * wm.K] = self.WM_IN_PA * drive[None, :]
+            if self.ach is not None:
+                wm.I_ext[0, :, wm.iPV] = self.WM_ERASE_PA * (1.0 - self.ach)
+            wm.step()
+            e_out = wm.R[0].index_select(0, self.wm_out)[:, :wm.K].mean(0).double()
+            self.wm_held.copy_(((e_out - self.WM_HELD_HZ) / (self.WM_FULL_HZ - self.WM_HELD_HZ)).clamp(0.0, 1.0))
+            if self.recall and not self.encoding:
+                # Ответ на обращение: удерживаемая тема — вход плана, пока звучит реплика собеседника.
+                heard = ((self.l4_hz - self.L4_THR_HZ) / self.L4_SCALE_HZ).clamp(0.0, 1.0) * (1.0 - s_now)
+                u = u + self.WM_GAIN * self.wm_held * heard.max()
         if self.ach is not None:
             # Граница события (провал ACh, read: 3 с между предложениями): план гаснет — стойкая активность рабочей
             # памяти держится на мускариновом CAN-токе, как у EC III (Jochems & Yoshida 2015; ec3_persistent.py).
@@ -185,8 +228,9 @@ def boundary_ach(brain) -> torch.Tensor | None:
     return ach if ach is not None else torch.ones((), device=brain.device)
 
 
-def attach(brain, recall: bool = False) -> None:
-    """Включить очередь у собранного (загруженного) мозга: клеток не прибавляет, шаг пересобирается."""
+def attach(brain, recall: bool = False, wm: bool = False) -> None:
+    """Включить очередь у собранного (загруженного) мозга: клеток не прибавляет, шаг пересобирается.
+    wm — рабочая память темы (Froudist-Walsh 2021) поверх очереди."""
 
     from brain.lkd_memory import word_tiles
 
@@ -196,6 +240,9 @@ def attach(brain, recall: bool = False) -> None:
     z.enable_queue(word_tiles(brain, "L23", area="motor"), memory_groups(brain), word_tiles(brain, "L4"))
     z.queue.recall = recall
     z.queue.ach = boundary_ach(brain)
+    if wm:
+        brain.cfg.speech_wm = True
+        z.queue.enable_wm()
     brain.recompile()
 
 

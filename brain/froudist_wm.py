@@ -162,7 +162,6 @@ class FroudistWM:
         self.R[:, :, 2 * K:] = p["r_0_e"]
         self.s_nmda, self.s_ampa, self.s_gaba, self.s_gaba_d, self.s_adapt, self.I_noise = z(), z(), z(), z(), z(), z()
         self.I_ext = z()
-        self.gen = torch.Generator(device=self.dev).manual_seed(seed)
 
     def fI(self, I):
         p, K = self.p, self.K
@@ -177,9 +176,11 @@ class FroudistWM:
     def step(self, eta: torch.Tensor | None = None) -> None:
         p, K, dt = self.p, self.K, self.dt_s
         if eta is None:
-            eta = torch.randn(self.R.shape, generator=self.gen, device=self.dev, dtype=self.R.dtype)
-        self.I_noise = self.I_noise - self.I_noise * (dt / p["tau_ampa"]) + eta * self.noise_on * (
-            math.sqrt(p["tau_ampa"] * p["std_noise"] ** 2) * math.sqrt(dt) / p["tau_ampa"])
+            # Общий генератор (собственный в записи CUDA Graph требует регистрации): зерно — torch.manual_seed.
+            eta = torch.randn(self.R.shape, device=self.dev, dtype=self.R.dtype)
+        # Состояние — на месте (шаг пишется в CUDA Graph мозга: новые тензоры ломали бы перенос состояния).
+        self.I_noise.copy_(self.I_noise - self.I_noise * (dt / p["tau_ampa"]) + eta * self.noise_on * (
+            math.sqrt(p["tau_ampa"] * p["std_noise"] ** 2) * math.sqrt(dt) / p["tau_ampa"]))
         sE_n, sE_a = self.s_nmda[..., self.iE], self.s_ampa[..., self.iE]          # [B, A, K]
         # Дальние: к дендритам E (поверхностные), к I (глубокие; в FEF — своя разбивка).
         lr_n_e = torch.einsum("ij,bjk->bik", self.W_e * self.nmda_da, sE_n) @ self.lr_dend * self.nmda[self.iD]
@@ -208,7 +209,7 @@ class FroudistWM:
         I_tot[..., self.iE] = I_tot[..., self.iE] + I_sd
         r_new = self.R + dt * self.fI(I_tot) / p["tau_ampa"] - dt * self.R / p["tau_ampa"]
         r_new[..., self.iD] = 0.0
-        self.R = r_new
+        self.R.copy_(r_new)
         E = self.R[..., self.iE]
         self.s_nmda[..., self.iE] += dt * (-self.s_nmda[..., self.iE] / p["tau_nmda"]
                                           + p["gamma_nmda"] * (1 - self.s_nmda[..., self.iE]) * E)

@@ -7,7 +7,7 @@
 веха «с одного раза» учит копию в памяти (файл мозга не меняется).
 
     PYTHONPATH=. .venv/bin/python tools/age_exam.py brain=чат-по-очереди.pt [pairs=кошка:мяукает,собака:лает]
-        [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2]]
+        [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2 [wm=1]]]
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def main(o: dict) -> None:
     if o.get("queue") == "1":
         from brain.speech_queue import attach
 
-        attach(mind.brain, recall=o.get("recall") == "1")  # очередь речи GODIVA (cfg.speech_queue[_recall])
+        attach(mind.brain, recall=o.get("recall") == "1", wm=o.get("wm") == "1")  # очередь речи GODIVA (cfg.speech_queue[_recall])
     life = WordsLife(mind)
     pairs = [tuple(p.split(":")) for p in o.get("pairs", "кошка:мяукает,собака:лает").split(",")]
     asks = int(o.get("asks", 2))
@@ -81,13 +81,25 @@ def main(o: dict) -> None:
         return mine > other
 
     talk, talks = 0, 0
-    life.live(DIALOG_GAP_MS)
+
+    def gap() -> None:
+        # Конец разговора — граница события, как между предложениями при чтении (провал ACh: план очереди и рабочая
+        # память темы гаснут); без очереди — просто тишина.
+        q = getattr(life.brain.circuits.get("bg_pfc"), "queue", None)
+        ach = getattr(q, "ach", None)
+        if ach is not None:
+            ach.fill_(0.0)
+        life.live(DIALOG_GAP_MS)
+        if ach is not None:
+            ach.fill_(1.0)
+
+    gap()
     ctrl = answer(life, neutral)
     log.append(f"  контроль: «{neutral}» без разговора → {' '.join(ctrl) or '— молчит'}")
     for _ in range(asks):
         for x, y in pairs:
             for first in (x, y):
-                life.live(DIALOG_GAP_MS)
+                gap()
                 said1 = answer(life, first)
                 said2 = answer(life, neutral)
                 ok = on_topic(said2, pair_of[first])

@@ -363,11 +363,17 @@ class WordsLife:
                         self._hear(w)
                         heard += 1
                     n_sent += 1
+                    q = getattr(b.circuits.get("bg_pfc"), "queue", None)
+                    q_ach = q.ach if q is not None and (not hold or q.ach is not words_z.ach_gate) else None
                     if hold:
                         words_z.ach_gate.fill_(0.0)
+                    if q_ach is not None:
+                        q_ach.fill_(0.0)                 # граница и для плана очереди речи (brain/speech_queue.py)
                     self._observe(self.BOUNDARY_MS)
                     if hold:
                         words_z.ach_gate.fill_(1.0)
+                    if q_ach is not None:
+                        q_ach.fill_(1.0)
             if getattr(z, "swr_depression", False):
                 # Покой после чтения (как сон после учёбы, Norimoto 2018): острые волны сами ослабляют синапсы, судорога
                 # выученного сходится к редким событиям (cfg.swr_depression, runs/ec3_swr_s1.log).

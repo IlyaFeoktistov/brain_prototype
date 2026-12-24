@@ -180,7 +180,9 @@ def boundary_ach(brain) -> torch.Tensor | None:
     """Тензор ACh границы события у памяти слов (CA3 Ecker с удержанием EC III) или None."""
 
     words = getattr(brain.circuits.get("ca3"), "words", None)
-    return getattr(words, "ach_gate", None)
+    ach = getattr(words, "ach_gate", None)
+    # Без удержания EC III — свой сигнал границы (ставят WordsLife.read и teach): тот же провал ACh на границе.
+    return ach if ach is not None else torch.ones((), device=brain.device)
 
 
 def attach(brain, recall: bool = False) -> None:

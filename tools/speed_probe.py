@@ -1,26 +1,22 @@
 """
-Скорость рабочего мозга чата: секунд счёта на 1 с жизни — как загружен (CUDA-граф), раскладка шага по частям (без
-графа, с синхронизацией: сети зон по отдельности и остальной шаг) и с собранным шагом (cfg.compile_step).
+На что уходит время шага мозга: 0.2 с жизни без сборки и без графа, профилировщик видеокарты раскладывает время ядер
+по меткам — сети зон по отдельности и остальной шаг (кора, таламус, доставка). Весь замер ~30 с.
 
-    PYTHONPATH=. .venv/bin/python tools/speed_probe.py [brain=runs/learned_s1_ec3swr.pt] [ms=1000] [compile=1]
+    PYTHONPATH=. .venv/bin/python tools/speed_probe.py [brain=runs/learned_s1_ec3swr.pt] [ms=200]
 """
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 
+os.environ.setdefault("BRAIN_COMPILE", "0")
+
 import torch
+from torch.profiler import ProfilerActivity, profile, record_function
 
 from brain.mind import Mind
-
-
-def timed(b, ms: float) -> float:
-    torch.cuda.synchronize()
-    t = time.time()
-    b.observe(ms)
-    torch.cuda.synchronize()
-    return (time.time() - t) / (ms / 1000.0)
 
 
 def main(o: dict) -> None:
@@ -28,49 +24,37 @@ def main(o: dict) -> None:
     mind.cfg.autosave = False
     b = mind.brain
     b.plasticity = False
-    ms = float(o.get("ms", 1000))
-    print(f"клеток {b.n}, шаг {b.cfg.dt_ms} мс, compile_step {b.cfg.compile_step}, сети зон {list(b.circuits)}",
-          flush=True)
-    b.observe(200.0)
-    print(f"как загружен (граф): {timed(b, ms):.1f} с на 1 с жизни", flush=True)
-
-    # Раскладка без графа: время каждой сети зоны в шаге и всего шага.
-    spent = {k: 0.0 for k in b.circuits}
-    orig = {}
     for k, c in b.circuits.items():
-        orig[k] = c.step
+        f = c.step
 
-        def wrap(*a, _k=k, _f=c.step, **kw):
-            torch.cuda.synchronize()
-            t0 = time.time()
-            out = _f(*a, **kw)
-            torch.cuda.synchronize()
-            spent[_k] += time.time() - t0
-            return out
+        def wrap(*a, _k=k, _f=f, **kw):
+            with record_function(f"зона {_k}"):
+                return _f(*a, **kw)
 
         c.step = wrap
-    steps = int(200 / b.cfg.dt_ms) // b.CHUNK
+    steps = int(float(o.get("ms", 200)) / b.cfg.dt_ms) // b.CHUNK
+    b._chunk(False)
     torch.cuda.synchronize()
-    t = time.time()
-    for _ in range(steps):
-        b._chunk(False)
-    torch.cuda.synchronize()
-    total = time.time() - t
-    n = steps * b.CHUNK
-    print(f"без графа: {total / n * 1000:.2f} мс на шаг ({total / 0.2:.1f} с на 1 с жизни)", flush=True)
-    for k, v in spent.items():
-        print(f"  сеть {k}: {v / n * 1000:.2f} мс на шаг ({v / total * 100:.0f}%)", flush=True)
-    print(f"  остальной шаг (кора, таламус, доставка): {(total - sum(spent.values())) / n * 1000:.2f} мс", flush=True)
-    for k, f in orig.items():
-        b.circuits[k].step = f
-
-    if o.get("compile", "1") == "1":
-        b.cfg.compile_step = True
-        b.recompile()
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
         t = time.time()
-        b.observe(200.0)
-        print(f"сборка шага: {time.time() - t:.0f} с", flush=True)
-        print(f"собранный шаг (граф): {timed(b, ms):.1f} с на 1 с жизни", flush=True)
+        for _ in range(steps):
+            with record_function("шаг"):
+                b._chunk(False)
+        torch.cuda.synchronize()
+        wall = time.time() - t
+    ev = {e.key: e for e in p.key_averages()}
+    total = ev["шаг"].device_time_total
+    print(f"{steps * b.CHUNK} шагов: стена {wall:.1f} с, ядра видеокарты {total / 1e6:.2f} с", flush=True)
+    rest = total
+    for k in b.circuits:
+        x = ev[f"зона {k}"].device_time_total
+        rest -= x
+        print(f"  зона {k}: {x / total * 100:.0f}% ядер", flush=True)
+    print(f"  остальной шаг: {rest / total * 100:.0f}% ядер", flush=True)
+    top = sorted((e for e in p.key_averages() if not e.key.startswith(("шаг", "зона"))),
+                 key=lambda e: -e.self_device_time_total)[:12]
+    for e in top:
+        print(f"    {e.self_device_time_total / total * 100:4.1f}%  x{e.count:6d}  {e.key[:70]}", flush=True)
 
 
 if __name__ == "__main__":

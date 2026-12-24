@@ -77,6 +77,10 @@ SWR_DEPRESSION = 0.005
 SWR_TAU_FAST, SWR_TAU_SLOW = 5.0, 2000.0     # мс: частота популяции PC в событии и фон
 SWR_FACTOR, SWR_MIN_HZ = 3.0, 2.0            # событие: частота PC выше фона ×3 и не ниже 2 Гц на клетку
 MAX_FIRED = 256                  # выстреливших PC за подшаг 0.1 мс (больше — потеря, счёт dropped)
+# Доставка PC → PC без учёбы — одним сбором на шаг мозга (все подшаги шага: задержка 2.2 мс длиннее шага 0.5 мс, их
+# приходы известны в начале шага). Ёмкость — выстреливших за шаг: в тишине пик 26 за 0.5 мс (runs/tmp/ca3_peaks.py,
+# 15 с, 2026-12-24); залп группы слова — до 125–250; сверх — счёт dropped. Было 5 × 256 мест на шаг, почти все пустые.
+MAX_FIRED_STEP = 512
 
 
 class Words:
@@ -178,6 +182,9 @@ class EckerZone:
         # Тормозные и PC → BC — плотные малые матрицы (150 клеток), свои случайные связи с вероятностями авторов.
         self.W_pi = ((torch.rand(N_PC, N_BC, generator=g) < P_BC).float() * W_PC_I).to(dev)
         self.W_ip = ((torch.rand(N_BC, N_PC, generator=g) < P_PC).float() * W_BC_E).to(dev)
+        # PC → BC по событиям: строки выстреливших [N_PC + 1, N_BC] (пустышка N_PC — нули) вместо плотного умножения
+        # 150 × 8000 на каждом подшаге (~5% шага мозга, профиль runs/tmp/prof_c.py). Те же связи и веса.
+        self.W_ip_rows = torch.cat([self.W_ip.t(), torch.zeros(1, N_BC, device=dev)]).contiguous()
         self.W_ii = ((torch.rand(N_BC, N_BC, generator=g) < P_BC).float() * W_BC_I).to(dev)
         # PC → PC: таблица исходящих [N_PC + 1, D] (последняя строка и хвосты — пустышка N_PC, вес 0) и входящих —
         # места в плоских весах [N_PC + 1, Din].
@@ -190,7 +197,13 @@ class EckerZone:
         self.d_pp = round(DELAY["pc_e"] / DT)
         self.ring_pp = torch.full((self.d_pp, MAX_FIRED), N_PC, dtype=torch.long, device=dev)
         self.d_ip, self.d_pi, self.d_ii = (round(DELAY[k] / DT) for k in ("bc_e", "pc_i", "bc_i"))
-        self.ring_ip = torch.zeros(self.d_ip, N_PC, device=dev)
+        if not 0 < self.d_ip < self.d_pp:
+            raise ValueError("CA3 Ecker: PC → BC читает кольцо PC → PC — нужна задержка короче")
+        if self.substeps > self.d_pp:
+            raise ValueError("CA3 Ecker: сбор PC → PC на шаг — шаг мозга длиннее задержки PC → PC")
+        self.ring_ip = torch.zeros(self.d_ip, N_PC, device=dev)  # не используется (PC → BC из ring_pp); для старых сохранений
+        self.sub_ar = torch.arange(self.substeps, device=dev)
+        self.ones_fired = torch.ones(1, MAX_FIRED, device=dev)
         self.ring_pi = torch.zeros(self.d_pi, N_BC, device=dev)
         self.ring_ii = torch.zeros(self.d_ii, N_BC, device=dev)
         self.tick = torch.zeros((), dtype=torch.long, device=dev)
@@ -240,6 +253,7 @@ class EckerZone:
         spread = N_PC + torch.arange(D).expand(N_PC + 1, D)
         self.out_dst = torch.where(post == N_PC, spread, post).to(dev)
         self.x_pp = torch.zeros(N_PC + D, device=dev)
+        self.x_step = torch.zeros(self.substeps * (N_PC + D), device=dev)
         self.w = w.reshape(-1).to(dev)                       # плоские веса, нС
         pos = rows * D + slot
         indeg = torch.bincount(cols, minlength=N_PC)
@@ -257,7 +271,22 @@ class EckerZone:
 
     # ------------------------------------------------------------------
 
-    def _substep(self, mf_p: torch.Tensor, learn: bool) -> torch.Tensor:
+    def _deliver_step(self) -> torch.Tensor:
+        """PC → PC всех подшагов шага одним сбором (без учёбы: веса за шаг не меняются) — [substeps, N_PC]."""
+
+        S, W = self.substeps, N_PC + self.D
+        flat = self.ring_pp.index_select(0, (self.tick + self.sub_ar) % self.d_pp).reshape(-1)
+        valid = flat < N_PC
+        pos = torch.nonzero_static(valid, size=MAX_FIRED_STEP, fill_value=flat.numel()).squeeze(1)
+        self.dropped.add_((valid.sum() - MAX_FIRED_STEP).clamp(min=0))
+        cell = torch.cat([flat, flat.new_full((1,), N_PC)])[pos]
+        sub = (pos // MAX_FIRED).clamp(max=S - 1)
+        dst = self.out_dst[cell] + (sub * W)[:, None]
+        self.x_step.zero_()
+        self.x_step.index_add_(0, dst.reshape(-1), self.w.view(-1, self.D)[cell].reshape(-1))
+        return self.x_step.view(S, W)[:, :N_PC]
+
+    def _substep(self, mf_p: torch.Tensor, learn: bool, x_pp: torch.Tensor | None = None) -> torch.Tensor:
         for s in (self.pc_e, self.pc_mf, self.pc_i, self.bc_e, self.bc_i):
             s.step()
         spk_pc = self.pc.step(self.pc_e.g + self.pc_mf.g, self.pc_i.g)
@@ -266,25 +295,29 @@ class EckerZone:
         self.dropped.add_((spk_pc.sum() - MAX_FIRED).clamp(min=0))
         # Индекс кольца — тензором через index_select/index_copy_: ring[i] с 0-мерным i делает .item() (ломает граф).
         i = (self.tick % self.d_pp).view(1)
-        arrived = self.ring_pp.index_select(0, i).squeeze(0)
+        if x_pp is None:
+            arrived = self.ring_pp.index_select(0, i).squeeze(0)
+            # PC → PC по событиям: строки пришедших (вес на момент прихода).
+            self.x_pp.zero_()
+            self.x_pp.index_add_(0, self.out_dst[arrived].reshape(-1), self.w.view(-1, self.D)[arrived].reshape(-1))
+            x_pp = self.x_pp[:N_PC]
+        # PC → BC: выстрелившие d_ip подшагов назад — из того же кольца (до записи текущих).
+        ip = self.ring_pp.index_select(0, ((self.tick - self.d_ip) % self.d_pp).view(1)).squeeze(0)
         self.ring_pp.index_copy_(0, i, fired.view(1, -1))
-        # PC → PC по событиям: строки пришедших (вес на момент прихода).
-        self.x_pp.zero_()
-        self.x_pp.index_add_(0, self.out_dst[arrived].reshape(-1), self.w.view(-1, self.D)[arrived].reshape(-1))
         if learn and self.swr_depression:
             # Покой при пластичности: рекуррентные как наяву (engage_scale), запись — по encode_scale.
             r = self.rest_mode
-            self.pc_e.add(self.x_pp[:N_PC] * (self.encode_scale * (1.0 - r) + self.engage_scale * r))
+            self.pc_e.add(x_pp * (self.encode_scale * (1.0 - r) + self.engage_scale * r))
         else:
-            self.pc_e.add(self.x_pp[:N_PC] * (self.encode_scale if learn else self.engage_scale))
-        for ring, d, spk in ((self.ring_ip, self.d_ip, spk_pc), (self.ring_pi, self.d_pi, spk_bc),
-                             (self.ring_ii, self.d_ii, spk_bc)):
+            self.pc_e.add(x_pp * (self.encode_scale if learn else self.engage_scale))
+        # Сумма строк — умножением на единицы (cuBLAS): .sum(0) сливался с шагом клеток в ядро, которое Triton не
+        # собирает в режиме учёбы (PassManager::run failed, 2026-12-24).
+        self.bc_e.add((self.ones_fired @ self.W_ip_rows[ip]).squeeze(0))
+        for ring, d, spk in ((self.ring_pi, self.d_pi, spk_bc), (self.ring_ii, self.d_ii, spk_bc)):
             j = (self.tick % d).view(1)
             out = ring.index_select(0, j).squeeze(0)
             ring.index_copy_(0, j, spk.float().view(1, -1))
-            if ring is self.ring_ip:
-                self.bc_e.add(self.W_ip @ out)
-            elif ring is self.ring_pi:
+            if ring is self.ring_pi:
                 self.pc_i.add(self.W_pi @ out)
             else:
                 self.bc_i.add(self.W_ii @ out)
@@ -347,8 +380,9 @@ class EckerZone:
         else:
             mf_p = torch.full((N_PC,), base, device=self.device)
         fired = torch.zeros(self.n, dtype=torch.bool, device=self.device)
+        x_step = None if learn else self._deliver_step()
         for k in range(self.substeps):
-            fired |= self._substep(mf_p, learn)
+            fired |= self._substep(mf_p, learn, None if x_step is None else x_step[k])
             if k == 0 and self.words is not None:
                 mf_p = torch.where(self.words.kick > 0, base + 0 * mf_p, mf_p)
         if self.words is not None:

@@ -194,7 +194,6 @@ class EckerZone:
         self.ring_pi = torch.zeros(self.d_pi, N_BC, device=dev)
         self.ring_ii = torch.zeros(self.d_ii, N_BC, device=dev)
         self.tick = torch.zeros((), dtype=torch.long, device=dev)
-        self.x_pp = torch.zeros(N_PC + 1, device=dev)          # приход PC → PC за подшаг (пустышка — последний)
         self.a_pre = torch.zeros(N_PC + 1, device=dev)
         self.a_post = torch.zeros(N_PC + 1, device=dev)
         self.k_stdp = math.exp(-DT / TAU_STDP)
@@ -235,6 +234,12 @@ class EckerZone:
         w[rows, slot] = vals
         self.D = D
         self.out_post = post.to(dev)
+        # Индекс доставки: пустые места (строка-пустышка выстреливших сверх числа и хвосты коротких строк) — в D разных
+        # фиктивных ячеек, а не все в N_PC: сотни тысяч атомарных сложений в один адрес шли очередью — 5 ядер по 0.3 мс,
+        # ~47% шага мозга (профиль runs/tmp/prof.py, 2026-12-24). Веса пустых мест 0 — сумма та же.
+        spread = N_PC + torch.arange(D).expand(N_PC + 1, D)
+        self.out_dst = torch.where(post == N_PC, spread, post).to(dev)
+        self.x_pp = torch.zeros(N_PC + D, device=dev)
         self.w = w.reshape(-1).to(dev)                       # плоские веса, нС
         pos = rows * D + slot
         indeg = torch.bincount(cols, minlength=N_PC)
@@ -265,7 +270,7 @@ class EckerZone:
         self.ring_pp.index_copy_(0, i, fired.view(1, -1))
         # PC → PC по событиям: строки пришедших (вес на момент прихода).
         self.x_pp.zero_()
-        self.x_pp.index_add_(0, self.out_post[arrived].reshape(-1), self.w.view(-1, self.D)[arrived].reshape(-1))
+        self.x_pp.index_add_(0, self.out_dst[arrived].reshape(-1), self.w.view(-1, self.D)[arrived].reshape(-1))
         if learn and self.swr_depression:
             # Покой при пластичности: рекуррентные как наяву (engage_scale), запись — по encode_scale.
             r = self.rest_mode

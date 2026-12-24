@@ -40,6 +40,16 @@ def describe_saved(path: Path) -> dict:
     return {**info, **data, "old": data.get("version") != FORMAT_VERSION}
 
 
+def _compile_default() -> bool:
+    """Собранный шаг (cfg.compile_step) — настройка запуска, не мозга: опыты выключали его при сборке, выключенное
+    сохранялось в файл и замедляло каждую загрузку в 1.85 раза (tools/speed_probe.py: 11.7 → 6.3 с на 1 с жизни,
+    2026-12-24). BRAIN_COMPILE=0 — выключить."""
+
+    import os
+
+    return os.environ.get("BRAIN_COMPILE", "1") == "1"
+
+
 class Mind:
     """
     Мозг целиком: конфигурация + синапсы + состояние нейронов. Всё
@@ -116,6 +126,7 @@ class Mind:
 
         cfg = BrainConfig.from_dict(state["config"])
         cfg.save_path = str(path)
+        cfg.compile_step = _compile_default()
 
         if device:
             cfg.device = device
@@ -139,6 +150,7 @@ class Mind:
         if state.get("version") != FORMAT_VERSION:
             raise ValueError(f"Неизвестная версия сохранения: {state.get('version')}")
         cfg = BrainConfig.from_dict(state["config"])
+        cfg.compile_step = _compile_default()
         if device:
             cfg.device = device
         old_names = [a.name for a in cfg.areas]

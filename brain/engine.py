@@ -3250,6 +3250,7 @@ class SpikingBrain:
                     c.queue.ach = boundary_ach(self)
                     if getattr(self.cfg, "speech_wm", False):
                         c.queue.enable_wm()
+                        c.queue.wm_ordered = bool(getattr(self.cfg, "speech_wm_ordered", False))
             else:
                 c = circuit.TypedCircuit(net, area, self.cfg.dt_ms, self.device, self.generator,
                                          compact, capacity=self.cfg.event_capacity)

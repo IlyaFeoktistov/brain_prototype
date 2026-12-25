@@ -10,8 +10,13 @@ PCI — индекс сложности возмущения (Casali et al. 2013
 Значимость — порог по фону: максимум |z| перед толчками (по всем источникам и бинам), 99-й перцентиль бутстрепа (Casali:
 бутстреп фона, α = 0.01).
 
-    PYTHONPATH=tools:. .venv/bin/python tools/awareness_probe.py cache=runs/chat5s_s1.pt [target=association]
+    PYTHONPATH=tools:. .venv/bin/python tools/awareness_probe.py cache=runs/chat5s_s1.pt | brain=runs/learned_s1_ecker5.pt [target=association]
         [frac=0.3] [mv=40] [trials=20] [parts=4] [states=wake,sleep,wake]
+
+Воспламенение (ladder=5,10,20,40 — лестница силы толчка, мВ; Dehaene, Sergent & Changeux 2003,
+https://doi.org/10.1073/pnas.1332574100; Dehaene & Changeux 2005, https://doi.org/10.1371/journal.pbio.0030141): на
+каждой ступени — охват (зон с ответом) и поздняя поддержанная активность 200–400 мс; окно ответа 500 мс. Воспламенение —
+скачок охвата и позднего ответа между соседними ступенями без массовых событий; плавный рост — не воспламенение.
 
 states — по очереди в одном мозге: бодрствование / сон (аденозин, переключатель VLPO) / снова бодрствование —
 замер обязан различать состояния и возвращаться после сна (иначе меряет размер сети, а не состояние).
@@ -72,7 +77,17 @@ def pci(sig: torch.Tensor) -> float:
 
 def main(o: dict) -> None:
     t0 = time.time()
-    b, _, port = setup(o)
+    if "brain" in o:
+        # Нынешний мозг (файл Mind, как у экзамена возраста), а не кэш старого маленького мозга.
+        from brain.mind import Mind
+        from bg_pfc_learn import Words
+
+        mind = Mind.load(o["brain"])
+        mind.cfg.autosave = False
+        b = mind.brain
+        port = Words.of(b)
+    else:
+        b, _, port = setup(o)
     b.plasticity = False
     parts = int(o.get("parts", 4))
     names = list(b.areas)
@@ -87,7 +102,9 @@ def main(o: dict) -> None:
                 src.append((f"{n}.{q}", slice(a, z)))
     target = o.get("target", "association")
     TE = b.areas[target].E
-    frac, mv = float(o.get("frac", 0.3)), float(o.get("mv", 40.0))
+    frac = float(o.get("frac", 0.3))
+    ladder = [float(x) for x in o.get("ladder", o.get("mv", "40")).split(",")]
+    post_ms = 500.0 if "ladder" in o else POST       # поздний ответ воспламенения — 200–400 мс
     g = torch.Generator().manual_seed(7)
     hit = TE.start + torch.randperm(TE.size, generator=g)[: int(frac * TE.size)].to(b.device)
     trials = int(o.get("trials", 20))
@@ -121,6 +138,49 @@ def main(o: dict) -> None:
     def asleep() -> bool:
         return b.level("galanin") > b.level("noradrenaline")
 
+    def probe(state: str, mv: float) -> dict:
+        pres, posts = [], []
+        for _ in range(trials):
+            pres.append(window(PRE))
+            b.bias[hit] += mv
+            r = obs(pulse)
+            b.bias[hit] -= mv
+            first = torch.stack([r[s].mean() for _, s in src]).cpu()[:, None]
+            posts.append(torch.cat([first, window(post_ms - pulse)], 1))
+            obs(GAP)
+        PRE_ = torch.stack(pres)                     # [проба, источник, бин]
+        POST_ = torch.stack(posts)
+        # z по своему фону каждого источника (разные базовые частоты зон сопоставимы).
+        mu = PRE_.mean((0, 2))[:, None]
+        sg = PRE_.std((0, 2))[:, None].clamp(min=1e-6)
+        resp = (POST_.mean(0) - mu) / sg * math.sqrt(trials)
+        # Порог: бутстреп фона — максимум |z| по всем источникам и бинам, 99-й перцентиль (Casali: α = 0.01).
+        gb = torch.Generator().manual_seed(11)
+        maxes = []
+        for _ in range(500):
+            idx = torch.randint(0, PRE_.shape[0], (trials,), generator=gb)
+            z = (PRE_[idx].mean(0) - mu) / sg * math.sqrt(trials)
+            maxes.append(float(z.abs().max()))
+        thr = sorted(maxes)[int(0.99 * len(maxes))]
+        sig = (resp.abs() > thr).int()
+        zone = lambda i: src[i][0].rsplit(".", 1)[0]
+        early = sorted({zone(i) for i in range(len(src)) if sig[i, : int(20 / BIN)].any()})
+        hitz = sorted({zone(i) for i in range(len(src)) if sig[i].any()})
+        late = sorted({zone(i) for i in range(len(src)) if sig[i, int(150 / BIN): int(300 / BIN)].any()})
+        late_ign = sorted({zone(i) for i in range(len(src)) if sig[i, int(200 / BIN): int(400 / BIN)].any()})
+        # Стереотипность: доля значимых бинов, где ответили > половины источников разом.
+        sync = float((sig.float().mean(0) > 0.5).float().mean())
+        value = pci(sig[:, : int(POST / BIN)])          # PCI — в окне Casali 0–300 мс
+        print(f"[{state}] толчок {target}: {len(hit)} E × {mv:g} мВ × {pulse:g} мс, проб {trials}; порог |z| {thr:.1f}\n"
+              f"[{state}] 0–20 мс (локальность толчка): зон {len(early)}: {' '.join(early)}\n"
+              f"[{state}] всего значимых бинов {int(sig.sum())} из {sig.numel()} ({float(sig.float().mean()):.3f}); "
+              f"зон с ответом {len(hitz)}: {' '.join(hitz)}\n"
+              f"[{state}] поздний ответ 150–300 мс: зон {len(late)}: {' '.join(late)}\n"
+              f"[{state}] разом > половины источников: {sync:.3f} бинов\n"
+              f"[{state}] PCI {value:.3f} [{time.time() - t0:.0f} с]", flush=True)
+        return {"state": state, "mv": mv, "resp": resp, "sig": sig, "pci": value, "zones": len(hitz),
+                "late": len(late_ign), "frac": float(sig.float().mean()), "sync": sync}
+
     results = []
     with b.frozen():
         for state in o.get("states", "wake").split(","):
@@ -135,46 +195,21 @@ def main(o: dict) -> None:
             print(f"[{state}] сон={asleep()}; покой 2 с: источников {len(src)}, живых {int(on.sum())}; "
                   f"средняя E {float(m.mean()):.2f} Гц; CV 5 мс (медиана) {float((sd / m.clamp(min=1e-9))[on].median()):.2f}; "
                   f"массовых событий {mass:.3f} бинов", flush=True)
-            pres, posts = [], []
-            for _ in range(trials):
-                pres.append(window(PRE))
-                b.bias[hit] += mv
-                r = obs(pulse)
-                b.bias[hit] -= mv
-                first = torch.stack([r[s].mean() for _, s in src]).cpu()[:, None]
-                posts.append(torch.cat([first, window(POST - pulse)], 1))
-                obs(GAP)
-            PRE_ = torch.stack(pres)                     # [проба, источник, бин]
-            POST_ = torch.stack(posts)
-            # z по своему фону каждого источника (разные базовые частоты зон сопоставимы).
-            mu = PRE_.mean((0, 2))[:, None]
-            sg = PRE_.std((0, 2))[:, None].clamp(min=1e-6)
-            resp = (POST_.mean(0) - mu) / sg * math.sqrt(trials)
-            # Порог: бутстреп фона — максимум |z| по всем источникам и бинам, 99-й перцентиль (Casali: α = 0.01).
-            gb = torch.Generator().manual_seed(11)
-            maxes = []
-            for _ in range(500):
-                idx = torch.randint(0, PRE_.shape[0], (trials,), generator=gb)
-                z = (PRE_[idx].mean(0) - mu) / sg * math.sqrt(trials)
-                maxes.append(float(z.abs().max()))
-            thr = sorted(maxes)[int(0.99 * len(maxes))]
-            sig = (resp.abs() > thr).int()
-            zone = lambda i: src[i][0].rsplit(".", 1)[0]
-            early = sorted({zone(i) for i in range(len(src)) if sig[i, : int(20 / BIN)].any()})
-            hitz = sorted({zone(i) for i in range(len(src)) if sig[i].any()})
-            late = sorted({zone(i) for i in range(len(src)) if sig[i, int(150 / BIN):].any()})
-            # Стереотипность: доля значимых бинов, где ответили > половины источников разом.
-            sync = float((sig.float().mean(0) > 0.5).float().mean())
-            value = pci(sig)
-            print(f"[{state}] толчок {target}: {len(hit)} E × {mv:g} мВ × {pulse:g} мс, проб {trials}; порог |z| {thr:.1f}\n"
-                  f"[{state}] 0–20 мс (локальность толчка): зон {len(early)}: {' '.join(early)}\n"
-                  f"[{state}] всего значимых бинов {int(sig.sum())} из {sig.numel()} ({float(sig.float().mean()):.3f}); "
-                  f"зон с ответом {len(hitz)}: {' '.join(hitz)}\n"
-                  f"[{state}] поздний ответ 150–300 мс: зон {len(late)}: {' '.join(late)}\n"
-                  f"[{state}] разом > половины источников: {sync:.3f} бинов\n"
-                  f"[{state}] PCI {value:.3f} [{time.time() - t0:.0f} с]", flush=True)
-            results.append({"state": state, "rest": rest, "resp": resp, "sig": sig, "pci": value})
+            ign = [probe(state, mv) for mv in ladder]
+            for r in ign:
+                r["rest"] = rest
+            results += ign
+            if len(ign) > 1:
+                print(f"[{state}] ВОСПЛАМЕНЕНИЕ, лестница силы толчка {target}:", flush=True)
+                for r in ign:
+                    print(f"[{state}]   {r['mv']:5g} мВ: зон с ответом {r['zones']:3d}, поздний 200–400 мс "
+                          f"{r['late']:3d}, значимых бинов {r['frac']:.3f}, разом {r['sync']:.3f}, PCI {r['pci']:.3f}",
+                          flush=True)
+                print(f"[{state}]   прирост охвата по ступеням: " + ", ".join(
+                    f"{a['mv']:g}→{c['mv']:g}: {c['zones'] - a['zones']:+d} зон, поздний {c['late'] - a['late']:+d}"
+                    for a, c in zip(ign, ign[1:])), flush=True)
     torch.save({"src": [n for n, _ in src], "results": results}, o.get("out", "runs/awareness_probe.pt"))
+
 
 if __name__ == "__main__":
     main(dict(kv.split("=", 1) for kv in sys.argv[1:]))

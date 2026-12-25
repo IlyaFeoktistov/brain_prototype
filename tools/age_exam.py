@@ -8,7 +8,7 @@
 веха «с одного раза» учит копию в памяти (файл мозга не меняется).
 
     PYTHONPATH=. .venv/bin/python tools/age_exam.py brain=чат-по-очереди.pt [pairs=кошка:мяукает,собака:лает]
-        [new=рыба:плывёт] [asks=8 [talk_asks=]] [seed=1] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2 [wm=1] [turn=0]]]
+        [new=рыба:плывёт] [asks=8 [talk_asks=]] [seed=1] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2 [wm=1 [wmo=1]] [turn=0]]]
         [self=600 — «себя»: урок «Разговоры» (cfg.nemo_self), нужен nemo=] [name=нейро — имя, которым мозг зовут] [say_gain=0 — абляция входа словаря в план речи]
         [nemo=900 — словарь NEMO (cfg.nemo_lexicon): урок «Словарь» на 900 предложений, словарь вехи 30 мес — сколько
         слов из 50 называет по значению]
@@ -71,7 +71,8 @@ def main(o: dict) -> None:
     if o.get("queue") == "1":
         from brain.speech_queue import attach
 
-        attach(mind.brain, recall=o.get("recall") == "1", wm=o.get("wm") == "1")  # очередь речи GODIVA (cfg.speech_queue[_recall])
+        attach(mind.brain, recall=o.get("recall") == "1", wm=o.get("wm") == "1",
+               wm_ordered=o.get("wmo") == "1")              # wmo=1 — тема в план через выученный порядок  # очередь речи GODIVA (cfg.speech_queue[_recall])
         if o.get("turn") == "0":
             # Абляция ворот хода: вход плана при вспоминании открыт всегда (как до 2026-12-24 вечера).
             mind.brain.circuits["bg_pfc"].queue.TURN_THR = -1e9

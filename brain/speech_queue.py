@@ -108,6 +108,7 @@ class SpeechQueue:
         # начинает сам мозг, когда видит предмет, а не в ответ на реплику).
         self.ext = torch.zeros(n_ch, dtype=torch.float64, device=device)
         self.wm = None                   # рабочая память темы (cfg.speech_wm) — enable_wm
+        self.wm_ordered = False          # cfg.speech_wm_ordered: тема входит в план через выученный рисунок (w)
         self.ach = None                  # ACh границы события (CA3 Ecker words.ach_gate: 0 — граница) — attach
         self.recall = False              # cfg.speech_queue_recall: вход плана при вспоминании — от CA3 по w
         self.encoding = False            # запись (чтение) — движок ставит = мозг.plasticity; encode_override — опыт
@@ -215,7 +216,16 @@ class SpeechQueue:
                 # Ответ на обращение: удерживаемая тема — вход плана в те же ворота хода (реплика собеседника; свой ход
                 # закрывает). Прежде ворота темы открывало любое слышимое слово, и своё «мяукает» впускало тему «кошка»
                 # обратно в план после стирания (runs/order_trace_gap_s2.log).
-                u = u + self.WM_GAIN * self.wm_held * self._turn_gate()
+                held = self.wm_held
+                if self.wm_ordered:
+                    # Тема — через тот же выученный рисунок, что ансамбли CA3 (cfg.speech_wm_ordered): удерживаемое
+                    # слово загружает план своей пары в выученном порядке, а не само себя. Напрямую тема «мяукает»
+                    # (~1) перебивала «кошка» из рисунка (0.43 × REC_GAIN) — рот сначала повторял подсказку:
+                    # «мяукает» → «мяукает кошка» 8/8, порядок 16/32 (runs/prof_s1.log). У GODIVA вход плана — готовый
+                    # градиент высказывания (Bohland et al. 2010), рабочая память ПФК держит последовательность с
+                    # градиентом по порядку (Averbeck et al. 2002), а не одно слово.
+                    held = self.REC_GAIN * (held[None, :] @ self.w)[0]
+                u = u + self.WM_GAIN * held * self._turn_gate()
         u = u + self.ext
         if self.ach is not None:
             # Граница события (провал ACh, read: 3 с между предложениями): план гаснет — стойкая активность рабочей
@@ -259,7 +269,7 @@ def boundary_ach(brain) -> torch.Tensor | None:
     return ach if ach is not None else torch.ones((), device=brain.device)
 
 
-def attach(brain, recall: bool = False, wm: bool = False) -> None:
+def attach(brain, recall: bool = False, wm: bool = False, wm_ordered: bool = False) -> None:
     """Включить очередь у собранного (загруженного) мозга: клеток не прибавляет, шаг пересобирается.
     wm — рабочая память темы (Froudist-Walsh 2021) поверх очереди."""
 
@@ -274,6 +284,8 @@ def attach(brain, recall: bool = False, wm: bool = False) -> None:
     if wm:
         brain.cfg.speech_wm = True
         z.queue.enable_wm()
+        brain.cfg.speech_wm_ordered = wm_ordered
+        z.queue.wm_ordered = wm_ordered
     brain.recompile()
 
 

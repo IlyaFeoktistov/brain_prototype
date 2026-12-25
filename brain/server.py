@@ -442,6 +442,39 @@ class WordsLife:
             q.ext.zero_()
         return blocks, said
 
+    SELF_WORDS = ("я", "меня", "ты", "тебя")
+
+    def overhear(self, n: int) -> str:
+        """Урок «Разговоры» (cfg.nemo_self): n фраз взрослых друг другу и ребёнку — словарь учит «я/ты» и имя. Слова
+        себя получают место в порту (мозг их слышит), чтобы рот мог их сказать."""
+
+        import random
+
+        if self.nemo is None or not getattr(self.mind.cfg, "nemo_self", False):
+            raise ValueError("нужны флаги «словарь на ансамблях NEMO» и «себя в словаре»")
+        name = self.mind.cfg.self_name
+        self.nemo.overhear(n, name, random.Random(self.nemo.sentences))
+        self.nemo.save()
+        for w in (*self.SELF_WORDS, name):
+            try:
+                self._word(w)
+            except ValueError:
+                pass                                    # мест в порту нет — понимать будет, сказать нет
+        und = {w: self.nemo.addressed([w]) for w in ("я", "тебя", name)}
+        return (f"{self.nemo.summary()}; «к кому обращаются» у слов: "
+                + ", ".join(f"{w} {x:.2f}" for w, x in und.items())
+                + "; о себе: " + " ".join(f"{w} {f:.2f}" for w, f in self.nemo.about_me(name).items()))
+
+    def _self_plan(self, words: list[str]) -> tuple[float, dict[str, float]]:
+        """Реплика обо мне (cfg.nemo_self) → вход плана речи: «я» и имя, сила — насколько реплика обо мне."""
+
+        if self.nemo is None or not getattr(self.mind.cfg, "nemo_self", False):
+            return 0.0, {}
+        a = self.nemo.addressed(words)
+        if a < 0.5:
+            return a, {}
+        return a, {w: a * f for w, f in self.nemo.about_me(self.mind.cfg.self_name).items()}
+
     def lexicon(self, n: int) -> str:
         """Урок «Словарь» (cfg.nemo_lexicon): мир n раз называет случайную пару «предмет действие» из 50 слов вехи
         30 мес (data/learning/lexicon/words50.txt), показывая её. Учит только словарь NEMO — шаг k-cap, вне времени
@@ -510,17 +543,30 @@ class WordsLife:
                 self.murmur.learn(w, self.murmur_book[w][0])
         if len(text.split()) > self.MAX_WORDS:
             out.append(f"(прозвучали первые {self.MAX_WORDS} слов)")
+        q = getattr(self.brain.circuits.get("bg_pfc"), "queue", None)
+        me, plan = self._self_plan(words) if speaking and q is not None else (0.0, {})
+        if plan:
+            # Обо мне («ты/тебя» в реплике собеседника): «я» и имя — вход плана, пока длится показ (SHOW_MS).
+            q.ext.zero_()
+            for w, x in plan.items():
+                if w in self.vocab and self.vocab.index(w) < q.ext.numel():
+                    q.ext[self.vocab.index(w)] = x
+            out.append(f"обо мне ({me:.2f}): план " + " ".join(f"{w} {x:.2f}" for w, x in plan.items()))
         if speaking:
             # Ответ: после реплики мозг ANSWER_MS живёт в тишине; слова, всплывшие выше своего фона (прибор
             # Murmur — электрод, не речь, ISSUES 58), — ответ. С памятью пар (cfg.pair_memory) всплывает связанное.
             t = 0.0
             while t < self.ANSWER_MS:
+                if plan and t >= self.SHOW_MS:
+                    q.ext.zero_()
                 r = self._observe(self.ANSWER_WIN)
                 self.murmur.read(r, self.ANSWER_WIN)
                 for word in self.murmur.above:
                     if word not in said:
                         said.append(word)
                 t += self.ANSWER_WIN
+            if plan:
+                q.ext.zero_()
             out.append("ответ (всплыло после реплики): " + (" ".join(said) if said else "— молчит"))
         return "\n".join(out)
 
@@ -925,6 +971,8 @@ class BrainHost:
                 return "\n".join(s.read(text) for _ in range(max(1, n)))
             if kind == "lexicon":
                 return s.lexicon(max(1, n))
+            if kind == "overhear":
+                return s.overhear(max(1, n))
             if kind == "course":
                 files = sorted(Path("data/learning/course").glob("*.txt"))
                 parts = []

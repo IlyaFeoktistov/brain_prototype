@@ -143,6 +143,7 @@ function Lessons({ actions }: { actions: MenuActions }) {
         <label className="inline">по <input type="number" min={1} max={7} value={last} onChange={(e) => setLast(Number(e.target.value))} /></label>
         <button type="button" onClick={() => run("course", { first, last })} title="data/learning/course: азбука → слоги → слова → фразы → факты → вопросы; повторов — кругов. Мозг со словами читает уроки со словами (04 фразы, 05 предложения, 06 факты), между предложениями — граница события">Курс</button>
         <button type="button" onClick={() => run("lexicon")} title="флаг «словарь NEMO»: мир называет случайную пару «предмет действие» из 50 первых слов (data/learning/lexicon/words50.txt), повторов — предложений (~900 до 50 слов); итог — сколько слов мозг называет по значению">Словарь</button>
+        <button type="button" onClick={() => run("overhear")} title="флаг «себя в словаре»: мама и папа говорят друг с другом и с ребёнком — словарь учит «я/ты» и имя; повторов — фраз (~600). В чате «как тебя зовут» — ответ о себе">Разговоры</button>
       </div>
       <textarea rows={3} value={text} placeholder="текст: мозг прочитает его по словам и запомнит (в порту 32 слова)" onChange={(e) => setText(e.target.value)} />
       <div className="buttons">

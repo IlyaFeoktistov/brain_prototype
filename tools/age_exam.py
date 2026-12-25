@@ -9,7 +9,7 @@
 
     PYTHONPATH=. .venv/bin/python tools/age_exam.py brain=чат-по-очереди.pt [pairs=кошка:мяукает,собака:лает]
         [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2 [wm=1] [turn=0]]]
-        [name=нейро — имя, которым мозг зовут] [say_gain=0 — абляция входа словаря в план речи]
+        [self=600 — «себя»: урок «Разговоры» (cfg.nemo_self), нужен nemo=] [name=нейро — имя, которым мозг зовут] [say_gain=0 — абляция входа словаря в план речи]
         [nemo=900 — словарь NEMO (cfg.nemo_lexicon): урок «Словарь» на 900 предложений, словарь вехи 30 мес — сколько
         слов из 50 называет по значению]
 """
@@ -66,6 +66,9 @@ def main(o: dict) -> None:
             mind.brain.recompile()
     if int(o.get("nemo", 0)):
         mind.cfg.nemo_lexicon = True
+    if int(o.get("self", 0)):
+        mind.cfg.nemo_self = True                 # «себя»: урок «Разговоры» после словаря (нужен nemo=)
+        mind.cfg.self_name = o.get("name", "нейро")
     life = WordsLife(mind)
     from pathlib import Path
 
@@ -144,15 +147,22 @@ def main(o: dict) -> None:
     if life.nemo is not None:
         # Словарь — слова, которые мозг называет по значению (значение → ансамбль → звук), а не длина списка.
         print(life.lexicon(int(o["nemo"])), flush=True)
+        if int(o.get("self", 0)):
+            # Разговоры до замера словаря: словарь — то, что мозг знает после всех уроков.
+            print("разговоры: " + life.overhear(int(o["self"])), flush=True)
         ok, total = life.nemo.named()
-        miss = [w for w in life.nemo.nouns + life.nemo.verbs if w not in ok]
+        okw = {x for g in ok for x in g.split("/")}
+        miss = [w for w in life.nemo.nouns + life.nemo.verbs if w not in okw]
         vocab = len(ok)
         vocab_note = f"NEMO называет по значению {vocab}/{total}" + (f", нет: {' '.join(miss)}" if miss else "")
         q = getattr(life.brain.circuits.get("bg_pfc"), "queue", None)
         if q is not None and life.murmur is not None and life.murmur.mouth is not None:
             # Вслух: мир показывает предмет/действие, названное словарём идёт в план речи, рот говорит. Рту доступны
             # только слова с местом в порту (моторная плитка и канал BG у слова).
-            spoken = [w for w in life.vocab if not w.startswith("_") and w in ok]
+            from brain.nemo_words import lexicon
+
+            shownable = set(sum(lexicon(), []))               # показать можно предмет и действие, не «я/ты»
+            spoken = [w for w in life.vocab if w in okw and w in shownable]
             right = 0
             for w in spoken:
                 gap()

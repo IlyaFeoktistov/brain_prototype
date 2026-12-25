@@ -28,6 +28,7 @@ import torch
 from scipy.stats import binom, truncnorm
 
 PHON, VISUAL, MOTOR, NOUN, VERB = "PHON", "VISUAL", "MOTOR", "NOUN", "VERB"
+ROLE = "ROLE"       # [не у авторов] роль в разговоре: блок 0 — тот, кто говорит, 1 — к кому обращаются (roles=True)
 
 # Пары (источник, цель), по которым идёт проекция у авторов (project_star, testIndexedWord) — только их храним.
 PAIRS = [(PHON, NOUN), (PHON, VERB), (VISUAL, NOUN), (MOTOR, VERB), (NOUN, NOUN), (VERB, VERB), (NOUN, PHON),
@@ -37,7 +38,8 @@ PAIRS = [(PHON, NOUN), (PHON, VERB), (VISUAL, NOUN), (MOTOR, VERB), (NOUN, NOUN)
 class NemoLex:
     def __init__(self, num_nouns: int, num_verbs: int, lex_n: int = 100000, lex_k: int = 50, phon_k: int = 100,
                  ctx_k: int = 100, p: float = 0.05, beta: float = 0.06, proj_rounds: int = 2, seed: int = 0,
-                 device: str = "cuda", lex_explicit: bool = False, cap: int = 4096):
+                 device: str = "cuda", lex_explicit: bool = False, cap: int = 4096, roles: bool = False,
+                 homeo: bool = False):
         self.dev = torch.device(device)
         self.g = torch.Generator(device=self.dev).manual_seed(seed)
         self.rnd = random.Random(seed)
@@ -49,6 +51,21 @@ class NemoLex:
         self.n = {PHON: self.lex_size * phon_k, VISUAL: num_nouns * ctx_k, MOTOR: num_verbs * ctx_k,
                   NOUN: lex_n, VERB: lex_n}
         self.k = {PHON: phon_k, VISUAL: ctx_k, MOTOR: ctx_k, NOUN: lex_k, VERB: lex_k}
+        # [не у авторов] roles: зона ROLE (2 блока) → NOUN, и обратные проекции NOUN → VISUAL/ROLE (понимание: слово →
+        # значение) — учатся тем же Хеббом, пока значение включено миром. Без roles — ровно как у авторов.
+        self.roles = roles
+        # Гомеостаз (Papadimitriou et al. 2020, https://doi.org/10.1073/pnas.2001893117: «through plasticity — gigantic
+        # synaptic weights after a long time… homeostasis through renormalization»; в NEMO у Dabagia et al. 2023,
+        # https://arxiv.org/abs/2306.03812, входные веса нейрона после раунда нормируются): после каждого предложения
+        # входные веса клетки от каждой зоны — к их числу (средний вес 1, как у ленивого хвоста). В коде авторов нет —
+        # без него словарь после новых уроков терял старые слова (зерно 1: 49 → 44, tools/nemo_self_bench.py).
+        self.homeo = homeo
+        self.homeo_targets = (NOUN, VERB)    # зоны словаря; выход в PHON — как у авторов (нормировка его делила «я»
+        #                                     между «я/меня» и «ем/сплю», tools/nemo_self_bench.py)
+        self.pairs = list(PAIRS)
+        if roles:
+            self.n[ROLE], self.k[ROLE] = 2 * ctx_k, ctx_k
+            self.pairs += [(ROLE, NOUN), (NOUN, VISUAL), (NOUN, ROLE)]
         self.explicit = {a: True for a in self.n}
         if not lex_explicit:
             self.explicit[NOUN] = self.explicit[VERB] = False
@@ -56,7 +73,7 @@ class NemoLex:
         self.w = {a: (self.n[a] if self.explicit[a] else 0) for a in self.n}
         self.cap = {a: (self.n[a] if self.explicit[a] else cap) for a in self.n}
         self.W = {}
-        for s, d in PAIRS:
+        for s, d in self.pairs:
             self.W[(s, d)] = self._bern(self.cap[s], self.cap[d])
             if not self.explicit[s]:
                 self.W[(s, d)][self.w[s]:] = 0.0
@@ -190,14 +207,21 @@ class NemoLex:
             pm[MOTOR] = [VERB]
         if self.winners[VISUAL] is not None:
             pm[VISUAL] = [NOUN]
+        if self.roles and self.winners[ROLE] is not None:
+            pm[ROLE] = [NOUN]
         self.project(pm)
         pm[NOUN] = [PHON, NOUN]
         pm[VERB] = [PHON, VERB]
+        if self.roles:
+            # Понимание: ансамбль слова учит связь к включённому значению (зона значения закреплена — не меняется).
+            pm[NOUN] += [a for a in (VISUAL, ROLE) if self.winners[a] is not None]
         for _ in range(self.proj_rounds):
             self.project(pm)
 
     def clear_context(self) -> None:
         self.winners[VISUAL] = self.winners[MOTOR] = None
+        if self.roles:
+            self.winners[ROLE] = None
 
     def parse_sentence(self, noun: int, verb: int) -> None:
         """verb — индекс слова (num_nouns … lex_size − 1), как у авторов."""
@@ -209,6 +233,19 @@ class NemoLex:
         self.activate(PHON, verb)
         self.project_star()
         self.clear_context()
+        self._homeostasis()
+
+    @torch.no_grad()
+    def _homeostasis(self) -> None:
+        if not self.homeo:
+            return
+        for (s, d), W in self.W.items():
+            if d not in self.homeo_targets:
+                continue
+            blk = W[:self.w[s], :self.w[d]]
+            tot = blk.sum(0)
+            cnt = (blk != 0).sum(0).float()
+            blk.mul_(torch.where(tot > 0, cnt / tot.clamp(min=1e-9), torch.ones_like(tot)))
 
     def train_random_sentence(self) -> None:
         noun = self.rnd.randint(0, self.num_nouns - 1)
@@ -229,6 +266,61 @@ class NemoLex:
         self.project({ctx: [lex]})
         self.project({lex: [PHON]})
         out = self.explicit_index(PHON)
+        self.clear_context()
+        self.plastic = plastic
+        return out
+
+    # --- [не у авторов] сцена с явными значениями и понимание (roles=True, brain/nemo_words.py «себя») ---
+    def parse_scene(self, noun: int, verb: int, visual: int, motor: int, role: int | None) -> None:
+        """Предложение «noun verb» (номера слов PHON), пока мир показывает: VISUAL visual (кто), MOTOR motor (что
+        делает), ROLE role (роль того, о ком речь: 0 — говорящий, 1 — к кому обращаются, None — третье лицо). Формы
+        одного действия («ем/ешь/ест») — разные слова с одним блоком MOTOR."""
+
+        # Значение местоимения — роль в разговоре, не лицо (дейксис): лицо при «я/ты» каждый раз другое, и общий блок
+        # лица склеивал все ансамбли NOUN в один (tools/nemo_self_bench.py: пересечение 46–50 из 50).
+        if role is None:
+            self.activate(VISUAL, visual)
+        else:
+            self.activate(ROLE, role)
+        self.activate(MOTOR, motor)
+        self.activate(PHON, noun)
+        self.project_star()
+        self.activate(PHON, verb)
+        self.project_star()
+        self.clear_context()
+        self._homeostasis()
+
+    def _blocks(self, area: str) -> torch.Tensor:
+        k = self.k[area]
+        return torch.bincount(self.winners[area] // k, minlength=self.n[area] // k).float() / k
+
+    @torch.no_grad()
+    def speak_from(self, ctx: dict[str, int]) -> torch.Tensor:
+        """Значения ctx (зона → блок) → NOUN → PHON; доля победителей PHON в блоке каждого слова."""
+
+        plastic, self.plastic = self.plastic, False
+        self.fixed[PHON] = False
+        for a, i in ctx.items():
+            self.activate(a, i)
+        self.project({a: [NOUN] for a in ctx})
+        self.project({NOUN: [PHON]})
+        out = self._blocks(PHON)
+        self.clear_context()
+        self.plastic = plastic
+        return out
+
+    @torch.no_grad()
+    def understand(self, word: int) -> dict[str, torch.Tensor]:
+        """Услышанное слово → NOUN → значение: доли блоков VISUAL и ROLE (понимание, обратные проекции)."""
+
+        plastic, self.plastic = self.plastic, False
+        self.activate(PHON, word)
+        self.project({PHON: [NOUN]})
+        for a in (VISUAL, ROLE):
+            self.fixed[a] = False
+        self.project({NOUN: [VISUAL, ROLE]})
+        out = {a: self._blocks(a) for a in (VISUAL, ROLE)}
+        self.fixed[PHON] = False
         self.clear_context()
         self.plastic = plastic
         return out

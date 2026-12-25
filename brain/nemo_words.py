@@ -23,7 +23,7 @@ from pathlib import Path
 
 import torch
 
-from brain.nemo_lex import MOTOR, NOUN, PHON, VERB, VISUAL, NemoLex
+from brain.nemo_lex import MOTOR, NOUN, PHON, ROLE, VERB, VISUAL, NemoLex
 
 LEXICON_50 = Path("data/learning/lexicon/words50.txt")
 
@@ -49,7 +49,9 @@ class NemoWords:
         self.nouns: list[str] = []
         self.verbs: list[str] = []
         self.sentences = 0
-        self.lex = NemoLex(self.PER_POS, self.PER_POS, seed=seed, device=str(device))
+        # roles: зона ROLE и понимание (слово → значение) для «себя» (cfg.nemo_self); homeo — гомеостаз весов словаря
+        # (без него новые уроки стирали старые слова: 49 → 44, с ним 50 → 50 на 2 зёрнах).
+        self.lex = NemoLex(self.PER_POS, self.PER_POS, seed=seed, device=str(device), roles=True, homeo=True)
         if path is not None and path.exists():
             self.load()
 
@@ -95,6 +97,71 @@ class NemoWords:
         for _ in range(n):
             self.hear_sentence(rnd.choice(nouns), rnd.choice(verbs))
 
+    # --- «себя» (cfg.nemo_self): подслушанные разговоры, Oshima-Takane 1988 ---
+    PEOPLE = ("мама", "папа")
+    ACTS = (("ем", "ешь", "ест"), ("сплю", "спишь", "спит"), ("играю", "играешь", "играет"), ("зовут", "зовут", None))
+    SPEAKER, ADDRESSEE = 0, 1                  # блоки ROLE
+
+    def overhear(self, n: int, name: str, rnd: random.Random, addr_child: float = 0.3) -> None:
+        """n фраз мира: говорят только взрослые (мама, папа) — друг другу или ребёнку (name); о ком речь: говорящий —
+        «я/меня», к кому обращаются — «ты/тебя», третий — имя (у «зовут» — только «меня/тебя зовут»). Мир показывает
+        лицо (у имени), роль (у местоимения — значение местоимения роль, не лицо: дейксис) и действие."""
+
+        people = list(self.PEOPLE) + [name]
+        for _ in range(n):
+            s = rnd.randrange(2)
+            a = 2 if rnd.random() < addr_child else 1 - s
+            r = rnd.choice([s, a, 3 - s - a])
+            act = rnd.randrange(len(self.ACTS))
+            if r == s:
+                noun, form, role = ("меня" if act == 3 else "я"), 0, self.SPEAKER
+            elif r == a:
+                noun, form, role = ("тебя" if act == 3 else "ты"), 1, self.ADDRESSEE
+            elif act == 3:
+                continue
+            else:
+                noun, form, role = people[r], 2, None
+            i = self._index(noun, self.nouns, self.verbs)
+            j = self._index(self.ACTS[act][form], self.verbs, self.nouns)
+            base = self.ACTS[act][2] or self.ACTS[act][0]
+            m = self._index(base, self.verbs, self.nouns)          # блок действия — у формы третьего лица
+            vis = self._index(people[r], self.nouns, self.verbs)
+            if None in (i, j, m, vis):
+                continue
+            self.lex.parse_scene(i, self.PER_POS + j, vis, m, role)
+            self.sentences += 1
+
+    def _phon(self, x: torch.Tensor, floor: float) -> dict[str, float]:
+        out = {}
+        for i in (x >= floor).nonzero().squeeze(1).tolist():
+            name = self.nouns[i] if i < len(self.nouns) else \
+                self.verbs[i - self.PER_POS] if 0 <= i - self.PER_POS < len(self.verbs) else None
+            if name is not None:
+                out[name] = float(x[i])
+        return out
+
+    @torch.no_grad()
+    def addressed(self, words: list[str]) -> float:
+        """Насколько реплика — обо мне: сильнейшая роль «к кому обращаются» у понятых слов (услышанное «ты/тебя» в
+        реплике, обращённой ко мне, — это я: точка зрения слушающего)."""
+
+        best = 0.0
+        for w in words:
+            if w in self.nouns:
+                best = max(best, float(self.lex.understand(self.nouns.index(w))[ROLE][self.ADDRESSEE]))
+        return best
+
+    @torch.no_grad()
+    def about_me(self, name: str, floor: float = 0.25, name_gain: float = 0.7) -> dict[str, float]:
+        """Высказывание о себе, когда говорю я: роль «говорящий» → «я», моё лицо → имя; градиент плана (GODIVA): роль
+        первой, имя слабее (name_gain [подбор: только порядок «я» → имя])."""
+
+        out = self._phon(self.lex.speak_from({ROLE: self.SPEAKER}), floor)
+        if name in self.nouns:
+            for w, f in self._phon(self.lex.speak_from({VISUAL: self.nouns.index(name)}), floor).items():
+                out[w] = max(out.get(w, 0.0), name_gain * f)
+        return out
+
     # --- назвать ---
     @torch.no_grad()
     def name(self, word: str) -> str | None:
@@ -136,8 +203,19 @@ class NemoWords:
     def named(self) -> tuple[list[str], int]:
         """Слова, которые мозг называет по значению, и сколько всего слышал."""
 
-        known = self.nouns + self.verbs
-        return [w for w in known if self.name(w) == w], len(known)
+        # Формы одного слова (лексемы: «ем/ешь/ест», «я/меня», «ты/тебя») делят одно значение — по значению называется
+        # одна из них; в словаре ребёнка это одно слово (опросник CDI считает лексемы).
+        groups = [set(a) - {None} for a in self.ACTS] + [{"я", "меня"}, {"ты", "тебя"}]
+        lexemes: list[set[str]] = []
+        for w in self.nouns + self.verbs:
+            g = next((x for x in groups if w in x), {w})
+            if g not in lexemes:
+                lexemes.append(g)
+        ok = []
+        for g in lexemes:
+            if any(self.name(w) in g for w in g if w in self.nouns or w in self.verbs):
+                ok.append("/".join(w for w in sorted(g) if w in self.nouns or w in self.verbs))
+        return ok, len(lexemes)
 
     def summary(self) -> str:
         ok, total = self.named()

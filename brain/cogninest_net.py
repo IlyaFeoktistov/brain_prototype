@@ -57,10 +57,13 @@ class CogniNet:
     PATTERN = 19
 
     def __init__(self, ref: str | None = None, device="cuda", seed: int = 12, dtype=torch.float32,
-                 side: int = SIDE, n_words: int = 12, overlap: bool = False, scale_density: bool = False):
+                 side: int = SIDE, n_words: int = 12, overlap: bool = False, scale_density: bool = False,
+                 glob_abs: bool = False):
         # scale_density — лист больше авторского с той же плотностью кода [стык, не у авторов]: рисунок слова — та же
         # доля зоны (19 / 625), общая тормозная — средняя частота зоны (вход × 625 / клеток), иначе на большом листе
         # рисунок вчетверо реже (вход клетки от рисунка ~0.2 вместо ~0.8) и торможение вчетверо сильнее.
+        # glob_abs — при scale_density общая тормозная считает число клеток, как у авторов (без деления): по средней
+        # частоте лист 50×50 загорается за 10 предъявлений (runs/cogni_ca_50_12dense_early.log, ~1400 кл. на зону).
         self.overlap = overlap
         self.scale_density = scale_density
         self.dev, self.dtype = torch.device(device), dtype
@@ -70,7 +73,7 @@ class CogniNet:
             self.side, self.na = side, side * side
             if scale_density:
                 self.PATTERN = round(19 * self.na / N_AREA)
-                self.glob_in = N_AREA / self.na
+                self.glob_in = 1.0 if glob_abs else N_AREA / self.na
             self.n = len(AREAS) * self.na
             self._build(seed, n_words)
         else:

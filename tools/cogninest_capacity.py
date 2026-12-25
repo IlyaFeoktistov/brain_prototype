@@ -86,7 +86,8 @@ def main(o: dict) -> None:
     tests = int(o.get("tests", 3))
     tic = time.time()
     net = CogniNet(None, seed=int(o.get("seed", 12)), side=side, n_words=words,
-                    overlap=o.get("overlap") == "1", scale_density=o.get("dense") == "1")
+                    overlap=o.get("overlap") == "1", scale_density=o.get("dense") == "1",
+                    glob_abs=o.get("gabs") == "1")
     print(f"лист {side}×{side}, слов {words}, E→E {len(net.ee_pre)}, учёба {reps} на слово", flush=True)
     done = 0
     for chunk in [int(x) for x in o.get("checks", str(reps)).split(",")]:

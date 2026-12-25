@@ -1,13 +1,15 @@
 """
 Возраст мозга по вехам развития речи (CDC «Learn the Signs. Act Early.», 2022: веха — то, что умеют ≥75% детей к
 возрасту; Zubler et al. 2022, https://doi.org/10.1542/peds.2021-052138; страницы https://www.cdc.gov/act-early/milestones/).
-Только вехи речи и памяти, которые можно предъявить чатом словами; прочие (жесты, книга, инструкции) — «не предъявить»,
-не в плюс и не в минус. Возраст — старшая полоса, у которой пройдены все проверяемые вехи, считая младшие.
+Все вехи речи (раздел CDC «Language/Communication») и памяти, которые можно предъявить словами, — проверяются, включая
+«я/мы», своё имя и вопросы; книга и картинка — показом значения (словарь NEMO, WordsLife.show); прочие (жесты, указание,
+инструкции, артикуляция) — «не предъявить», не в плюс и не в минус. Возраст — старшая полоса, у которой пройдены все проверяемые вехи, считая младшие.
 Ответы — тем же кодом, что в вебе (brain/server.WordsLife.reply), пластичность выключена (чат — вспоминание);
 веха «с одного раза» учит копию в памяти (файл мозга не меняется).
 
     PYTHONPATH=. .venv/bin/python tools/age_exam.py brain=чат-по-очереди.pt [pairs=кошка:мяукает,собака:лает]
         [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2 [wm=1] [turn=0]]]
+        [name=нейро — имя, которым мозг зовут] [say_gain=0 — абляция входа словаря в план речи]
         [nemo=900 — словарь NEMO (cfg.nemo_lexicon): урок «Словарь» на 900 предложений, словарь вехи 30 мес — сколько
         слов из 50 называет по значению]
 """
@@ -23,10 +25,25 @@ from brain.server import WordsLife
 DIALOG_GAP_MS = 3000.0      # тишина перед разговором: прошлая тема гаснет
 
 
+HISTORY: list[tuple[list[str], list[str]]] = []      # (реплика собеседника, сказанное мозгом) за весь экзамен
+
+
 def answer(life: WordsLife, word: str) -> list[str]:
     out = [x for x in life.reply(word).split("\n") if x.startswith("ответ")]
     said = out[0].split(":", 1)[1].strip() if out else ""
-    return [] if said.startswith("—") else said.split()
+    said = [] if said.startswith("—") else said.split()
+    HISTORY.append((word.split(), said))
+    return said
+
+
+def used_not_echo(words: set[str]) -> list[str]:
+    """Слова из words, которые мозг сказал сам (не повтор той же реплики собеседника)."""
+
+    return sorted({w for asked, said in HISTORY for w in said if w in words and w not in asked})
+
+
+SELF_WORDS = {"я", "мне", "меня", "мной", "мы", "нас", "нам", "мой", "моя", "моё"}      # CDC 30 мес: «I», «me», «we»
+QUESTION_WORDS = {"кто", "что", "где", "почему", "зачем", "куда", "когда"}               # CDC 36 мес: who/what/where/why
 
 
 def main(o: dict) -> None:
@@ -50,6 +67,11 @@ def main(o: dict) -> None:
     if int(o.get("nemo", 0)):
         mind.cfg.nemo_lexicon = True
     life = WordsLife(mind)
+    from pathlib import Path
+
+    # Экзамен файл мозга не меняет: новые слова реплик и чтения — в словарь-копию.
+    life.vocab_path = Path("runs/tmp") / (Path(o.get("brain", "чат-по-очереди.pt")).stem + ".exam.words.json")
+    life.vocab_path.parent.mkdir(parents=True, exist_ok=True)
     pairs = [tuple(p.split(":")) for p in o.get("pairs", "кошка:мяукает,собака:лает").split(",")]
     asks = int(o.get("asks", 2))
     for _ in range(30):
@@ -118,6 +140,7 @@ def main(o: dict) -> None:
     vocab = sum(1 for w in life.vocab if not w.startswith("_"))
     cap = life.port.cfg.words_count
     vocab_note = f"словарь {vocab}, мест в порту {cap}"
+    shown: dict[bool, list[bool]] = {False: [], True: []}      # показ: предмет (False) / действие (True) → назвал ли
     if life.nemo is not None:
         # Словарь — слова, которые мозг называет по значению (значение → ансамбль → звук), а не длина списка.
         print(life.lexicon(int(o["nemo"])), flush=True)
@@ -135,6 +158,7 @@ def main(o: dict) -> None:
                 gap()
                 blocks, said = life.show(w, float(o.get("say_gain", 1.0)))   # say_gain=0 — абляция входа словаря
                 right += bool(said) and said[0] == w
+                shown[life.nemo.verbs.count(w) > 0].append(bool(said) and said[0] == w)
                 log.append(f"  показ {w}: словарь {' '.join(f'{x} {f:.2f}' for x, f in blocks.items()) or '—'}; "
                            f"рот → {' '.join(said) or '— молчит'} {'✓' if said and said[0] == w else '✗'}")
             vocab_note += f"; вслух первым словом {right}/{len(spoken)} (слов с местом в порту)"
@@ -148,6 +172,19 @@ def main(o: dict) -> None:
         fresh = nb in said
         log.append(f"  после одного «{na} {nb}.»: «{na}» → {' '.join(said) or '— молчит'}")
 
+    # Своё имя (CDC 36 мес): «как тебя зовут» → имя, которым мозг зовут (name=; не учено — не скажет).
+    my_name = o.get("name", "нейро")
+    gap()
+    said_name = answer(life, "как тебя зовут")
+    log.append(f"  «как тебя зовут» → {' '.join(said_name) or '— молчит'} (имя «{my_name}»)")
+
+    def most(xs: list[bool]) -> bool:
+        return bool(xs) and sum(xs) >= (3 * len(xs) + 3) // 4
+
+    def shown_note(xs: list[bool]) -> str:
+        return f"{sum(xs)}/{len(xs)} вслух" if xs else "нет показа (нужны словарь NEMO, очередь речи и рот)"
+
+    self_used, asked_q = used_not_echo(SELF_WORDS), used_not_echo(QUESTION_WORDS)
     need = (3 * n + 3) // 4                                 # «большинство»: ≥ 3/4 вопросов
     rows = [
         (12, "зовёт особым словом → на знакомое слово отвечает словом", any_word >= need, f"{any_word}/{n}"),
@@ -158,13 +195,18 @@ def main(o: dict) -> None:
         (30, "около 50 слов", vocab >= 50, vocab_note),
         (30, "два слова с действием («собачка бежит») → «A B» по порядку", both > 0 and ordered >= need,
          f"по порядку {ordered}/{n}"),
+        (30, "называет предмет, когда показывают и спрашивают «что это?»", most(shown[False]), shown_note(shown[False])),
+        (30, "говорит «я», «мне», «мы» (не эхом)", bool(self_used), ", ".join(self_used) or "ни разу"),
+        (36, "говорит, какое действие на картинке", most(shown[True]), shown_note(shown[True])),
+        (36, "называет своё имя, когда спрашивают", my_name in said_name, " ".join(said_name) or "молчит"),
+        (36, "задаёт вопросы «кто», «что», «где», «почему» (не эхом)", bool(asked_q), ", ".join(asked_q) or "ни разу"),
         (36, "учится слову с одного раза (Carey & Bartlett 1978)", bool(fresh),
          "нет мест в порту" if fresh is None else ("да" if fresh else "нет")),
         (36, "разговор в 2 обмена → на нейтральную реплику ответ на теме прошлого обмена", talk >= (3 * talks + 3) // 4,
          f"на теме {talk}/{talks}"),
     ]
     skipped = ["12: машет «пока», понимает «нет»", "15: следует жесту, указывает", "18: одношаговое указание",
-               "24: показывает в книге и части тела", "30: называет в книге, «я/мы»", "36: задаёт вопросы, своё имя"]
+               "24: показывает в книге и части тела, жесты", "36: говорит понятно (слова — готовые коды, артикуляции нет)"]
     print("\n".join(log))
     age = 0
     for band in sorted({r[0] for r in rows}):

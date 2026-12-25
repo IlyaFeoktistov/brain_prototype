@@ -217,6 +217,17 @@ FLAGS: tuple[Flag, ...] = (
          replace="спайковая рабочая память ПФК с избирательными популяциями (Compte 2000 / Wang 2001)",
          stage="exam",
          remove_test="спайковая рабочая память ПФК держит тему: экзамен «разговор в 2 обмена» так же"),
+    Flag("nemo_lexicon", "словарь на ансамблях NEMO: слово ↔ значение, слова сверх мест порта", "runtime",
+         "not_debugged",
+         "Модель Mitropolsky & Papadimitriou 2023 (сверена с кодом авторов; 50 слов — 50/50 к 900 предложениям, держит "
+         "48–49/50). Звук слова → PHON, значение — готовым кодом мира (VISUAL/MOTOR), учится по предложениям из двух слов "
+         "при чтении и уроком «Словарь»; назвать — значение → ансамбль → звук. УПРОЩЕНИЕ — k-cap вместо спайков, заданные "
+         "блоки звука и значения; выход в рот пока прибором. Экзамен возраста (nemo=900): 36 мес на 2 зёрнах, без него 24 "
+         "(веха 30 мес «около 50 слов» — 50/50 по значению).",
+         "brain/nemo_words.py, brain/nemo_lex.py, docs/transfer/NEMO_TRANSFER.md",
+         replace="спайковая височная кора: ансамбли слов в средней височной извилине, звук — из слуховой коры, значение — из зрительной и моторной",
+         stage="exam",
+         remove_test="спайковая кора слов держит ≥ 50 слов: веха 30 мес без NEMO"),
     Flag("self_hearing", "мозг слышит себя: голос рта возвращается в уши (порт слов)", "runtime", "not_debugged",
          "Рот (brain/body.Mouth) — громкость слова из сглаженной частоты его моторной плитки (0.5 с, от 10 до 15 Гц); "
          "голос идёт в те же рецепторы, что и чужой. Нужен speech_out.",
@@ -312,6 +323,8 @@ def switch(mind, key: str, on: bool) -> None:
         b.set_dendrite_coincidence(on)
     elif key == "murmur":
         cfg.murmur = on
+    elif key == "nemo_lexicon":
+        cfg.nemo_lexicon = on          # WordsLife.nemo создаётся при первом обращении
     elif key == "va_current_off":
         cfg.va_current_off = on
         b.bias[b.areas[VA_AREA].E.slice] += -va_bias_mv(cfg) if on else va_bias_mv(cfg)

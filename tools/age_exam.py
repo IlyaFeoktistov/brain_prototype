@@ -8,6 +8,8 @@
 
     PYTHONPATH=. .venv/bin/python tools/age_exam.py brain=чат-по-очереди.pt [pairs=кошка:мяукает,собака:лает]
         [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2 [wm=1] [turn=0]]]
+        [nemo=900 — словарь NEMO (cfg.nemo_lexicon): урок «Словарь» на 900 предложений, словарь вехи 30 мес — сколько
+        слов из 50 называет по значению]
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ def main(o: dict) -> None:
             # Абляция ворот хода: вход плана при вспоминании открыт всегда (как до 2026-12-24 вечера).
             mind.brain.circuits["bg_pfc"].queue.TURN_THR = -1e9
             mind.brain.recompile()
+    if int(o.get("nemo", 0)):
+        mind.cfg.nemo_lexicon = True
     life = WordsLife(mind)
     pairs = [tuple(p.split(":")) for p in o.get("pairs", "кошка:мяукает,собака:лает").split(",")]
     asks = int(o.get("asks", 2))
@@ -113,6 +117,14 @@ def main(o: dict) -> None:
                            f"{' '.join(said2) or '— молчит'} {'✓' if ok else '✗'}")
     vocab = sum(1 for w in life.vocab if not w.startswith("_"))
     cap = life.port.cfg.words_count
+    vocab_note = f"словарь {vocab}, мест в порту {cap}"
+    if life.nemo is not None:
+        # Словарь — слова, которые мозг называет по значению (значение → ансамбль → звук), а не длина списка.
+        print(life.lexicon(int(o["nemo"])), flush=True)
+        ok, total = life.nemo.named()
+        miss = [w for w in life.nemo.nouns + life.nemo.verbs if w not in ok]
+        vocab = len(ok)
+        vocab_note = f"NEMO называет по значению {vocab}/{total}" + (f", нет: {' '.join(miss)}" if miss else "")
 
     # Веха «с одного раза»: новая пара — одно прочтение (как в вебе «Прочитать текст»: пластичность и покой после).
     na, nb = o.get("new", "рыба:плывёт").split(":")
@@ -130,7 +142,7 @@ def main(o: dict) -> None:
          f"{partner}/{n}"),
         (18, "пробует 3+ слова → 3+ разных слова не эхом", len(produced) >= 3, ", ".join(sorted(produced)) or "—"),
         (24, "два слова вместе → пара в выученном порядке (в обе стороны вопроса — порядок пары)", both > 0 and ordered >= need, f"по порядку {ordered}/{n}"),
-        (30, "около 50 слов", vocab >= 50, f"словарь {vocab}, мест в порту {cap}"),
+        (30, "около 50 слов", vocab >= 50, vocab_note),
         (30, "два слова с действием («собачка бежит») → «A B» по порядку", both > 0 and ordered >= need,
          f"по порядку {ordered}/{n}"),
         (36, "учится слову с одного раза (Carey & Bartlett 1978)", bool(fresh),

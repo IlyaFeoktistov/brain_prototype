@@ -267,6 +267,21 @@ class WordsLife:
         self.on_murmur = None
         self.murmur = Murmur(self.brain, self.vocab) if self.port is not None else None
         self.murmur_book: dict[int, tuple[torch.Tensor, int]] = {}
+        self._nemo = None
+
+    @property
+    def nemo(self):
+        """Словарь NEMO (cfg.nemo_lexicon), лениво: файл рядом с мозгом (.nemo.pt)."""
+
+        if not getattr(self.mind.cfg, "nemo_lexicon", False):
+            return None
+        if self._nemo is None:
+            from brain.nemo_words import NemoWords
+
+            path = Path(self.mind.cfg.save_path).with_suffix(".nemo.pt") if getattr(self.mind.cfg, "autosave", True) \
+                else None
+            self._nemo = NemoWords(path, self.brain.device, seed=int(getattr(self.mind.cfg, "seed", 0)))
+        return self._nemo
 
     VOICE_MS = 50.0         # кусок жизни, после которого рот обновляет команду (и голос, если мозг себя слышит)
 
@@ -387,7 +402,30 @@ class WordsLife:
         out = f"прочитано {n_sent} предложений, {heard} слов; словарь порта {len(self.vocab)}/{self.port.cfg.words_count}"
         if skipped:
             out += f"; мест в порту нет — пропущено {len(skipped)}: {' '.join(sorted(skipped)[:20])}"
+            if self.nemo is not None:
+                out += " (словарь NEMO их учит)"
+        if self.nemo is not None:
+            done, skip = self.nemo.read(text)
+            self.nemo.save()
+            out += f"\nсловарь NEMO: учился на {done} предложениях «предмет действие» (прочих {skip}); " + \
+                self.nemo.summary().split(": ", 1)[1]
         return out
+
+    def lexicon(self, n: int) -> str:
+        """Урок «Словарь» (cfg.nemo_lexicon): мир n раз называет случайную пару «предмет действие» из 50 слов вехи
+        30 мес (data/learning/lexicon/words50.txt), показывая её. Учит только словарь NEMO — шаг k-cap, вне времени
+        спайкового мозга (упрощение: 50 слов не помещаются в порт)."""
+
+        import random
+
+        from brain.nemo_words import lexicon
+
+        if self.nemo is None:
+            raise ValueError("словарь NEMO выключен — флаг «словарь на ансамблях NEMO»")
+        nouns, verbs = lexicon()
+        self.nemo.world(n, nouns, verbs, random.Random(self.nemo.sentences))
+        self.nemo.save()
+        return self.nemo.summary()
 
     def reply(self, text: str) -> str:
         if self.port is None:
@@ -847,6 +885,8 @@ class BrainHost:
             s.halt = False
             if kind == "read":
                 return "\n".join(s.read(text) for _ in range(max(1, n)))
+            if kind == "lexicon":
+                return s.lexicon(max(1, n))
             if kind == "course":
                 files = sorted(Path("data/learning/course").glob("*.txt"))
                 parts = []
@@ -857,7 +897,7 @@ class BrainHost:
                         for _ in range(max(1, n)):
                             parts.append(f"{f.stem}: {s.read(body)}")
                 return "\n".join(parts) or "в выбранных уроках нет шагов со словами"
-            raise ValueError(f"урок «{kind}» — у мозга с глазом; у мозга со словами — «Прочитать текст» и «Курс»")
+            raise ValueError(f"урок «{kind}» — у мозга с глазом; у мозга со словами — «Прочитать текст», «Курс» и «Словарь»")
         if self.teacher is None:
             raise ValueError("уроки — у мозга с глазом и рукой")
         t, s = self.teacher, self.session

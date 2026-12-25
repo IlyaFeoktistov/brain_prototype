@@ -44,6 +44,11 @@ VIG_OFF_PA, VIG_OFF_MS = 40.0, 50.0
 # https://doi.org/10.1038/nn1032). Без него при W_IN сдвиг покоя мозга (2.6 → 3.0–3.9 Гц) — 40–136 пА постоянного
 # тока у порога, рабочее пространство зажигалось само (runs/gnw_word2_s1.log). τ 2 с [подобрано: дольше слова и фразы].
 TAU_BASE = 2.0
+# Сглаживание частоты входа, с: 1759 клеток L2/3 стоят за височную кору из миллионов — их пуассоновский шум конечного
+# размера (покой 2.7 Гц: ±0.56 Гц в окне 5 мс по Пуассону, измерено ±0.67 — tools/gnw_input_snr.py) при W_IN — броски
+# ~100 пА в STP против шума модели 5 пА: самовозгорание в 5–7 из 20 проб (runs/ignition_gnw2_s1.pt). Усреднение по
+# времени заменяет недостающие клетки (дисперсия ∝ 1/(N·T)); слово длится ~300 мс. τ 20 мс [подобрано: шум ~×1/3].
+TAU_IN = 0.02
 
 
 class KlatzmannZone:
@@ -78,6 +83,7 @@ class KlatzmannZone:
         self.w_in = torch.tensor(W_IN, device=dev)
         self.s_rest = s_rest
         self.s_base = torch.tensor(s_rest, device=dev)    # медленное среднее входа (привыкание)
+        self.r_in = torch.tensor(assoc_rest_hz, device=dev)  # сглаженная частота входа, Гц
         # Выход
         g = torch.Generator().manual_seed(int(torch.randint(0, 2**31 - 1, (1,), generator=generator,
                                                             device=generator.device)))
@@ -100,6 +106,8 @@ class KlatzmannZone:
     def step(self, ext_mv: torch.Tensor, fired_prev: torch.Tensor, brain_spikes: torch.Tensor):
         net = self.net
         r = brain_spikes[self.assoc].float().mean() / (DT)                       # Гц на клетку за шаг
+        self.r_in.copy_(self.r_in + (r - self.r_in) * (DT / TAU_IN))
+        r = self.r_in
         self.s_in.copy_(self.s_in + DT * (-self.s_in / TAU_A + GAMMA_A * (1 - self.s_in) * r))
         self.s_base.copy_(self.s_base + (self.s_in - self.s_base) * (DT / TAU_BASE))
         ext1 = (self.in_mask * (self.w_in * self.in_gain * (self.s_in - self.s_base)))[None]
@@ -123,7 +131,7 @@ class KlatzmannZone:
     def _tensors(self) -> dict:
         n = self.net
         return {k: getattr(n, k) for k in ("s1n", "s2n", "s1a", "s2a", "si", "r1", "r2", "ri", "n1", "n2", "ni")} | \
-            {"s_in": self.s_in, "s_base": self.s_base}
+            {"s_in": self.s_in, "s_base": self.s_base, "r_in": self.r_in}
 
     def state_dict(self) -> dict:
         return {k: v.clone() for k, v in self._tensors().items()}

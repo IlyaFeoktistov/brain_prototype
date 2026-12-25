@@ -203,7 +203,22 @@ def main(o: dict) -> None:
               f"[{state}] поздний ответ 150–300 мс: зон {len(late)}: {' '.join(late)}\n"
               f"[{state}] разом > половины источников: {sync:.3f} бинов\n"
               f"[{state}] PCI {value:.3f} [{time.time() - t0:.0f} с]", flush=True)
-        return {"state": state, "mv": mv, "resp": resp, "sig": sig, "pci": value, "zones": len(hitz),
+        det = None
+        if gnw is not None:
+            # Обнаружение по пробам (Klatzmann 2025, Figure 2; пустые пробы — mv 0): попадание — 9/46d в 200–400 мс
+            # выше 10 Гц при тишине до толчка (до — горело: проба занята самовозгоранием, не в счёт).
+            ip = [i for i, (nm, _) in enumerate(src) if nm == "gnw:9/46d"][0]
+            gi = [i for i, (nm, _) in enumerate(src) if nm.startswith("gnw:")]
+            late_t = POST_[:, :, int(200 / BIN): int(400 / BIN)].mean(2)
+            quiet = PRE_[:, ip, -int(100 / BIN):].mean(1) < 5.0
+            got = (late_t[:, ip] > 10.0) & quiet
+            nz = (late_t[:, gi] > 10.0).sum(1).float()
+            det = {"quiet": int(quiet.sum()), "hits": int(got.sum()),
+                   "zones_hit": float(nz[got].mean()) if got.any() else 0.0}
+            print(f"[{state}] обнаружение: тихих до толчка {det['quiet']}/{trials}, попаданий {det['hits']} "
+                  f"({det['hits'] / max(det['quiet'], 1):.2f}); зон модели горит в 200–400 мс у попаданий "
+                  f"{det['zones_hit']:.1f}", flush=True)
+        return {"state": state, "mv": mv, "resp": resp, "sig": sig, "pci": value, "zones": len(hitz), "det": det,
                 "pre_trials": PRE_, "post_trials": POST_,
                 "late": len(late_ign), "frac": float(sig.float().mean()), "sync": sync}
 
@@ -232,7 +247,8 @@ def main(o: dict) -> None:
                 print(f"[{state}] ВОСПЛАМЕНЕНИЕ, лестница силы толчка {target}:", flush=True)
                 for r in ign:
                     print(f"[{state}]   {r['mv']:5g} мВ: зон с ответом {r['zones']:3d}, поздний 200–400 мс "
-                          f"{r['late']:3d}, значимых бинов {r['frac']:.3f}, разом {r['sync']:.3f}, PCI {r['pci']:.3f}",
+                          f"{r['late']:3d}, значимых бинов {r['frac']:.3f}, разом {r['sync']:.3f}, PCI {r['pci']:.3f}"
+                          + (f"; попаданий {r['det']['hits']}/{r['det']['quiet']} тихих" if r.get("det") else ""),
                           flush=True)
                 print(f"[{state}]   прирост охвата по ступеням: " + ", ".join(
                     f"{a['mv']:g}→{c['mv']:g}: {c['zones'] - a['zones']:+d} зон, поздний {c['late'] - a['late']:+d}"

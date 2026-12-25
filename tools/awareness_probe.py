@@ -11,7 +11,7 @@ PCI — индекс сложности возмущения (Casali et al. 2013
 бутстреп фона, α = 0.01).
 
     PYTHONPATH=tools:. .venv/bin/python tools/awareness_probe.py cache=runs/chat5s_s1.pt | brain=runs/learned_s1_ecker5.pt [target=association]
-        [frac=0.3] [mv=40] [trials=20] [parts=4] [states=wake,sleep,wake]
+        [frac=0.3] [mv=40] [trials=20] [parts=4] [states=wake,sleep,wake] [workspace=1 | gnw=1]
 
 Воспламенение (ladder=5,10,20,40 — лестница силы толчка, мВ; Dehaene, Sergent & Changeux 2003,
 https://doi.org/10.1073/pnas.1332574100; Dehaene & Changeux 2005, https://doi.org/10.1371/journal.pbio.0030141): на
@@ -82,7 +82,16 @@ def main(o: dict) -> None:
         from brain.mind import Mind
         from bg_pfc_learn import Words
 
-        mind = Mind.load(o["brain"])
+        if o.get("gnw", "0") == "1":
+            # Рабочее пространство Klatzmann 2025 зоной поверх обученного мозга (cfg.klatzmann_workspace).
+            from brain.klatzmann_zone import configure as gnw_configure
+            mind = Mind.load_extended(o["brain"], gnw_configure)
+        elif o.get("workspace", "0") == "1":
+            # Рабочее пространство Joglekar 2018 зоной поверх обученного мозга (cfg.joglekar_workspace).
+            from brain.joglekar_zone import configure
+            mind = Mind.load_extended(o["brain"], configure)
+        else:
+            mind = Mind.load(o["brain"])
         mind.cfg.autosave = False
         b = mind.brain
         port = Words.of(b)
@@ -93,6 +102,15 @@ def main(o: dict) -> None:
     names = list(b.areas)
     src = []
     for n in names:
+        if n == "gnw":
+            from brain.klatzmann_zone import sources as gnw_sources
+            src += [(nm, idx.to(b.device)) for nm, idx in gnw_sources(b)]
+            continue
+        if n == "workspace":
+            # Зоны сети Joglekar — отдельными источниками (охват считается по ним).
+            from brain.joglekar_zone import sources
+            src += sources(b)
+            continue
         E = b.areas[n].E
         step = max(1, E.size // parts)
         for q in range(parts):
@@ -108,6 +126,8 @@ def main(o: dict) -> None:
     g = torch.Generator().manual_seed(7)
     hit = TE.start + torch.randperm(TE.size, generator=g)[: int(frac * TE.size)].to(b.device)
     trials = int(o.get("trials", 20))
+    gnw = b.circuits.get("gnw")
+    from brain.klatzmann_zone import VIG_OFF_MS, VIG_OFF_PA
     pulse = float(o.get("pulse_ms", BIN))
 
     def window(ms: float) -> torch.Tensor:
@@ -147,6 +167,11 @@ def main(o: dict) -> None:
             b.bias[hit] -= mv
             first = torch.stack([r[s].mean() for _, s in src]).cpu()[:, None]
             posts.append(torch.cat([first, window(post_ms - pulse)], 1))
+            if gnw is not None:
+                # Конец пробы — снятие бдительности (Klatzmann 2025: зажжённое держится, пока она не снята).
+                gnw.vigil.fill_(-VIG_OFF_PA)
+                obs(VIG_OFF_MS)
+                gnw.vigil.fill_(0.0)
             obs(GAP)
         PRE_ = torch.stack(pres)                     # [проба, источник, бин]
         POST_ = torch.stack(posts)
@@ -179,6 +204,7 @@ def main(o: dict) -> None:
               f"[{state}] разом > половины источников: {sync:.3f} бинов\n"
               f"[{state}] PCI {value:.3f} [{time.time() - t0:.0f} с]", flush=True)
         return {"state": state, "mv": mv, "resp": resp, "sig": sig, "pci": value, "zones": len(hitz),
+                "pre_trials": PRE_, "post_trials": POST_,
                 "late": len(late_ign), "frac": float(sig.float().mean()), "sync": sync}
 
     results = []
@@ -187,6 +213,9 @@ def main(o: dict) -> None:
             occ["x"] = OCC[state]
             for _ in range(int(float(o.get("settle", 3000)) / 500)):
                 obs(500.0)                           # переход в состояние
+            if gnw is not None:
+                # Прогрев кончается снятием бдительности (зажжённое при переходе — до опыта).
+                gnw.vigil.fill_(-VIG_OFF_PA); obs(VIG_OFF_MS); gnw.vigil.fill_(0.0); obs(500.0)
             rest = window(2000.0)
             m, sd = rest.mean(1), rest.std(1)
             on = m > 0.05

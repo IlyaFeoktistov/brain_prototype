@@ -1,0 +1,8 @@
+{
+  "model": "joglekar",
+  "paper": "Joglekar, Mejias, Yang & Wang 2018, Neuron 98:222-234, https://doi.org/10.1016/j.neuron.2018.02.031",
+  "source": "github.com/xjwanglab/JoglekarEtAl2018_Neuron (consciousness.py); перенос brain/joglekar_net.py",
+  "note": "рабочее пространство коры (cfg.joglekar_workspace) — brain/joglekar_zone.py, ISSUES 64; 29 зон × (1600 E + 400 I) LIF",
+  "principal": "E",
+  "groups": {"E": {"cells": 46400, "excitatory": true}, "I": {"cells": 11600, "excitatory": false}}
+}

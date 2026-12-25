@@ -1464,6 +1464,12 @@ class BrainConfig:
     eprop_weights: str = "runs/eprop_words_s1_carry.pt"
     # мВ на единицу выхода считывателя [подобрать на ходу]: верное ожидание ~3.8 → ~4 мВ к L2/3 плитки.
     eprop_out_mv: float = 1.0
+    # [упрощение] Рабочее пространство коры — 29 зон Joglekar et al. 2018 (зона «workspace», brain/joglekar_zone.py):
+    # вход — L2/3 ассоциативной коры в зоны STP, выход — лобные зоны в L2/3 префронтальной. Воспламенение по Dehaene.
+    joglekar_workspace: bool = False
+    # [упрощение] Рабочее пространство коры — 40 зон Klatzmann et al. 2025 частотами (зона «gnw», brain/klatzmann_zone.py):
+    # зажигание лобно-теменной сети, гаснет снятием бдительности. Вход и выход — как у joglekar_workspace.
+    klatzmann_workspace: bool = False
     # CA3 Ecker: саморегуляция частоты острых волн (Norimoto 2018) вместо нормировки входа клетки 144 нС.
     swr_depression: bool = False
     # Множитель STDP PC → PC CA3 при памяти пар на CA3 (A₊ и A₋ авторов разом) — УПРОЩЕНИЕ (ISSUES 61): у авторов

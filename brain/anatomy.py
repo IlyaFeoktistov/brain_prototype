@@ -168,6 +168,10 @@ SEQ_CIRCUIT = "memory/seq_bouhadjar.json"
 EPROP_CIRCUIT = "cortex/eprop_bellec.json"
 # Периринальная кора Samarth 2017 (brain/prc_samarth.py; cfg.prc_zone).
 PRC_CIRCUIT = "cortex/prc_samarth.json"
+# Рабочее пространство коры Joglekar et al. 2018 (brain/joglekar_zone.py; cfg.joglekar_workspace): 29 зон × 2000 LIF.
+WORKSPACE_CIRCUIT = "cortex/joglekar_workspace.json"
+# Рабочее пространство Klatzmann et al. 2025 (brain/klatzmann_zone.py; cfg.klatzmann_workspace): 40 зон частотами.
+GNW_CIRCUIT = "cortex/klatzmann_gnw.json"
 # Память пар — упрощение (brain/lkd_memory.py; cfg.pair_memory).
 PAIR_MEMORY_CIRCUIT = "memory/lkd2014.json"
 # Префронтальная петля BG (brain/bg_pfc.py): SNr авторов и прочих клеток сети (Lindahl 2016, сеть 10 000).
@@ -270,6 +274,13 @@ def areas(cfg) -> list[AreaSpec]:
         # cfg.eprop_cortex: кора слов e-prop (Bellec 2020, brain/eprop_zone.py) — ожидание следующего слова.
         *([AreaSpec("eprop", "кора слов e-prop (Bellec 2020)", cells=200, circuit=EPROP_CIRCUIT,
                     local_inhibitory=0.0)] if getattr(cfg, "eprop_cortex", False) else []),
+        # cfg.joglekar_workspace: рабочее пространство коры (Joglekar 2018, 29 зон макаки) — воспламенение.
+        *([AreaSpec("workspace", "рабочее пространство коры (Joglekar 2018, 29 зон)", cells=46400,
+                    circuit=WORKSPACE_CIRCUIT, local_inhibitory=_circuit_inhibitory(WORKSPACE_CIRCUIT))]
+          if getattr(cfg, "joglekar_workspace", False) else []),
+        # cfg.klatzmann_workspace: рабочее пространство коры (Klatzmann 2025, 40 зон) — зажигание и гашение бдительностью.
+        *([AreaSpec("gnw", "рабочее пространство коры (Klatzmann 2025, 40 зон)", cells=4000, circuit=GNW_CIRCUIT,
+                    local_inhibitory=_circuit_inhibitory(GNW_CIRCUIT))] if getattr(cfg, "klatzmann_workspace", False) else []),
         _nucleus("ca1", "CA1 гиппокампа", cells=HIPPOCAMPUS_CELLS["ca1"]),
         # ---- зрение и рука (колонки) ----
         # V1 — простые клетки L4 (вход сетчатки) и сложные L2/3 (Hubel &

@@ -1,0 +1,8 @@
+{
+  "model": "klatzmann",
+  "paper": "Klatzmann et al. 2025, Cell Reports 44:115372, https://doi.org/10.1016/j.celrep.2025.115372",
+  "source": "github.com/ulyssek/atoum (8cff5b8), model_class.py; перенос brain/klatzmann_net.py",
+  "note": "рабочее пространство коры (cfg.klatzmann_workspace) — brain/klatzmann_zone.py; 40 зон × (50 E1 + 50 E2 + 25 I) пуассоновских клеток по частотам модели",
+  "principal": "E",
+  "groups": {"E": {"cells": 4000, "excitatory": true}, "I": {"cells": 1000, "excitatory": false}}
+}

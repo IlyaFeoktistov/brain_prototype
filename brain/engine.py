@@ -3191,6 +3191,30 @@ class SpikingBrain:
 
                 c = EpropZone(area, self.cfg.dt_ms, self.device, word_tiles(self, "L4"), word_tiles(self, "L23"),
                               self.decay_m.numel(), self.cfg.eprop_weights, self.cfg.eprop_out_mv)
+            elif net.get("model") == "joglekar":
+                # Рабочее пространство Joglekar 2018 (brain/joglekar_zone.py): вход — L2/3 E ассоциативной коры в STP,
+                # выход — лобные зоны сети в L2/3 E префронтальной; покой входа — цель L2/3 колонки.
+                from brain.joglekar_zone import JoglekarZone
+
+                assoc = self.areas["association"].layers["L23"]["E"]
+                # Выход — в префронтальную; в цепи чата её нет: лобные зоны сети и есть ПФК, их выход — обратной
+                # проекцией в L2/3 ассоциативной (у макаки 46/8 → верхняя височная), дальше — в BG по входу коры.
+                pfc = self.areas["prefrontal" if "prefrontal" in self.areas else "association"].layers["L23"]["E"]
+                rest = {l: e for l, e, *_ in self.cfg.column_target_hz}["L23"]
+                c = JoglekarZone(area, self.cfg.dt_ms, self.device, self.generator,
+                                 torch.arange(assoc.start, assoc.start + assoc.size),
+                                 torch.arange(pfc.start, pfc.start + pfc.size), self.decay_m, rest)
+            elif net.get("model") == "klatzmann":
+                # Рабочее пространство Klatzmann 2025 (brain/klatzmann_zone.py): вход — частота L2/3 E ассоциативной в
+                # STP, выход — лобные зоны в L2/3 E префронтальной (в цепи чата — ассоциативной).
+                from brain.klatzmann_zone import KlatzmannZone
+
+                assoc = self.areas["association"].layers["L23"]["E"]
+                pfc = self.areas["prefrontal" if "prefrontal" in self.areas else "association"].layers["L23"]["E"]
+                rest = {l: e for l, e, *_ in self.cfg.column_target_hz}["L23"]
+                c = KlatzmannZone(area, self.cfg.dt_ms, self.device, self.generator,
+                                  torch.arange(assoc.start, assoc.start + assoc.size),
+                                  torch.arange(pfc.start, pfc.start + pfc.size), self.decay_m, rest)
             elif net.get("model") == "lkd2014":
                 # Память пар — упрощение (brain/lkd_memory.py, ISSUES 61): вход — клетки L4 плиток слов, выход — L2/3.
                 from brain.lkd_memory import LKDZone, word_tiles

@@ -103,6 +103,10 @@ class SpeechQueue:
             self.l4_size = ls.to(device, torch.float64)
             self.l4_hz = torch.zeros(len(l4_tiles), dtype=torch.float64, device=device)
         self.w = torch.zeros(n_ch, n_ch, dtype=torch.float64, device=device)   # CA3 слова → план (outstar)
+        # Вход плана от словаря (cfg.nemo_lexicon, WordsLife.show): доля блока PHON слова, 0–1 — названное словарём
+        # по значению; как у авторов GODIVA u — готовый градиент высказывания (ворота хода не нужны: называние
+        # начинает сам мозг, когда видит предмет, а не в ответ на реплику).
+        self.ext = torch.zeros(n_ch, dtype=torch.float64, device=device)
         self.wm = None                   # рабочая память темы (cfg.speech_wm) — enable_wm
         self.ach = None                  # ACh границы события (CA3 Ecker words.ach_gate: 0 — граница) — attach
         self.recall = False              # cfg.speech_queue_recall: вход плана при вспоминании — от CA3 по w
@@ -212,6 +216,7 @@ class SpeechQueue:
                 # закрывает). Прежде ворота темы открывало любое слышимое слово, и своё «мяукает» впускало тему «кошка»
                 # обратно в план после стирания (runs/order_trace_gap_s2.log).
                 u = u + self.WM_GAIN * self.wm_held * self._turn_gate()
+        u = u + self.ext
         if self.ach is not None:
             # Граница события (провал ACh, read: 3 с между предложениями): план гаснет — стойкая активность рабочей
             # памяти держится на мускариновом CAN-токе, как у EC III (Jochems & Yoshida 2015; ec3_persistent.py).

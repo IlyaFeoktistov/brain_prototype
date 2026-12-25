@@ -125,6 +125,19 @@ def main(o: dict) -> None:
         miss = [w for w in life.nemo.nouns + life.nemo.verbs if w not in ok]
         vocab = len(ok)
         vocab_note = f"NEMO называет по значению {vocab}/{total}" + (f", нет: {' '.join(miss)}" if miss else "")
+        q = getattr(life.brain.circuits.get("bg_pfc"), "queue", None)
+        if q is not None and life.murmur is not None and life.murmur.mouth is not None:
+            # Вслух: мир показывает предмет/действие, названное словарём идёт в план речи, рот говорит. Рту доступны
+            # только слова с местом в порту (моторная плитка и канал BG у слова).
+            spoken = [w for w in life.vocab if not w.startswith("_") and w in ok]
+            right = 0
+            for w in spoken:
+                gap()
+                blocks, said = life.show(w, float(o.get("say_gain", 1.0)))   # say_gain=0 — абляция входа словаря
+                right += bool(said) and said[0] == w
+                log.append(f"  показ {w}: словарь {' '.join(f'{x} {f:.2f}' for x, f in blocks.items()) or '—'}; "
+                           f"рот → {' '.join(said) or '— молчит'} {'✓' if said and said[0] == w else '✗'}")
+            vocab_note += f"; вслух первым словом {right}/{len(spoken)} (слов с местом в порту)"
 
     # Веха «с одного раза»: новая пара — одно прочтение (как в вебе «Прочитать текст»: пластичность и покой после).
     na, nb = o.get("new", "рыба:плывёт").split(":")

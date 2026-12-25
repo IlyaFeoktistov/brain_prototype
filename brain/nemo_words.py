@@ -112,6 +112,27 @@ class NemoWords:
         return self.nouns[out] if out < self.PER_POS and out < len(self.nouns) else \
             self.verbs[out - self.PER_POS] if 0 <= out - self.PER_POS < len(self.verbs) else None
 
+    @torch.no_grad()
+    def say_blocks(self, word: str, floor: float = 0.25) -> dict[str, float]:
+        """Значение слова → блоки PHON с долей победителей ≥ floor: {слово: доля} — выход словаря в план речи."""
+
+        if word in self.nouns:
+            w = self.nouns.index(word)
+        elif word in self.verbs:
+            w = self.PER_POS + self.verbs.index(word)
+        else:
+            return {}
+        self.lex.test_word(w)
+        k = self.lex.k[PHON]
+        cnt = torch.bincount(self.lex.winners[PHON] // k, minlength=2 * self.PER_POS).float() / k
+        out = {}
+        for i in (cnt >= floor).nonzero().squeeze(1).tolist():
+            name = self.nouns[i] if i < len(self.nouns) else \
+                self.verbs[i - self.PER_POS] if 0 <= i - self.PER_POS < len(self.verbs) else None
+            if name is not None:
+                out[name] = float(cnt[i])
+        return out
+
     def named(self) -> tuple[list[str], int]:
         """Слова, которые мозг называет по значению, и сколько всего слышал."""
 

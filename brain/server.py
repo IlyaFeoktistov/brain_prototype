@@ -411,6 +411,37 @@ class WordsLife:
                 self.nemo.summary().split(": ", 1)[1]
         return out
 
+    SHOW_MS = 600.0          # мир показывает предмет столько, сколько звучит слово с паузой (OFF_MS)
+
+    def show(self, word: str, gain: float = 1.0) -> tuple[dict[str, float], list[str]]:
+        """Мир показывает значение слова (предмет / действие); словарь называет его (PHON), названное — вход плана
+        очереди речи (cfg.speech_queue) пока предмет виден, дальше рот говорит сам. ({слово PHON: доля}, сказанное
+        ртом за показ и ANSWER_MS после). gain — усиление входа словаря в план (0 — абляция)."""
+
+        if self.nemo is None:
+            raise ValueError("словарь NEMO выключен — флаг «словарь на ансамблях NEMO»")
+        q = getattr(self.brain.circuits.get("bg_pfc"), "queue", None)
+        if q is None or self.murmur is None or self.murmur.mouth is None:
+            raise ValueError("назвать вслух — нужны очередь речи (speech_queue) и рот (speech_out)")
+        blocks = self.nemo.say_blocks(word)
+        said: list[str] = []
+        q.ext.zero_()
+        for name, frac in blocks.items():
+            if name in self.vocab and self.vocab.index(name) < q.ext.numel():
+                q.ext[self.vocab.index(name)] = gain * frac           # слова без места в порту рту не сказать (долг)
+        t = 0.0
+        try:
+            while t < self.SHOW_MS + self.ANSWER_MS - 1e-6:
+                if t >= self.SHOW_MS:
+                    q.ext.zero_()
+                r = self._observe(self.ANSWER_WIN)
+                self.murmur.read(r, self.ANSWER_WIN)
+                said += [x for x in self.murmur.above if x not in said]
+                t += self.ANSWER_WIN
+        finally:
+            q.ext.zero_()
+        return blocks, said
+
     def lexicon(self, n: int) -> str:
         """Урок «Словарь» (cfg.nemo_lexicon): мир n раз называет случайную пару «предмет действие» из 50 слов вехи
         30 мес (data/learning/lexicon/words50.txt), показывая её. Учит только словарь NEMO — шаг k-cap, вне времени
@@ -870,6 +901,13 @@ class BrainHost:
         self.need()
         s = self.session
         if isinstance(s, WordsLife):
+            if text.lower().startswith("покажи "):
+                # Мир показывает значение слова (флаг словаря NEMO): мозг называет вслух (WordsLife.show).
+                word = text.split(None, 1)[1].strip().lower()
+                blocks, said = s.show(word)
+                return (f"мир показывает «{word}»; словарь: "
+                        + (" ".join(f"{x} {f:.2f}" for x, f in blocks.items()) or "— не ансамбль")
+                        + "\nответ (сказал ртом): " + (" ".join(said) or "— молчит"))
             return s.reply(text)
         s.line, s.gaze = text + " ", 0.0
         self.screen()

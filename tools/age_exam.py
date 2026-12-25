@@ -8,7 +8,7 @@
 веха «с одного раза» учит копию в памяти (файл мозга не меняется).
 
     PYTHONPATH=. .venv/bin/python tools/age_exam.py brain=чат-по-очереди.pt [pairs=кошка:мяукает,собака:лает]
-        [new=рыба:плывёт] [asks=2] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2 [wm=1] [turn=0]]]
+        [new=рыба:плывёт] [asks=8 [talk_asks=]] [seed=1] [eprop=веса коры e-prop] [queue=1 [recall=1 teach=2 [wm=1] [turn=0]]]
         [self=600 — «себя»: урок «Разговоры» (cfg.nemo_self), нужен nemo=] [name=нейро — имя, которым мозг зовут] [say_gain=0 — абляция входа словаря в план речи]
         [nemo=900 — словарь NEMO (cfg.nemo_lexicon): урок «Словарь» на 900 предложений, словарь вехи 30 мес — сколько
         слов из 50 называет по значению]
@@ -56,6 +56,18 @@ def main(o: dict) -> None:
     else:
         mind = Mind.load(o.get("brain", "чат-по-очереди.pt"))
     mind.cfg.autosave = False
+    if "seed" in o:
+        # Зерно прогона: шум мозга (генератор движка, общий torch) и порядок вопросов — свои у каждого зерна. Повтор
+        # бит в бит не обещан: атомарные сложения на GPU недетерминированы, сеть хаотична — итог мерится долей по
+        # многим пробам и зёрнам (tools/profile_sum.py), а не одним прогоном.
+        import random
+
+        import torch
+
+        sd = int(o["seed"])
+        mind.brain.generator.manual_seed(sd * 1_000_003 + 17)
+        torch.manual_seed(sd)
+        random.seed(sd)
     if o.get("queue") == "1":
         from brain.speech_queue import attach
 
@@ -76,7 +88,7 @@ def main(o: dict) -> None:
     life.vocab_path = Path("runs/tmp") / (Path(o.get("brain", "чат-по-очереди.pt")).stem + ".exam.words.json")
     life.vocab_path.parent.mkdir(parents=True, exist_ok=True)
     pairs = [tuple(p.split(":")) for p in o.get("pairs", "кошка:мяукает,собака:лает").split(",")]
-    asks = int(o.get("asks", 2))
+    asks = int(o.get("asks", 8))          # 8 кругов × 4 вопроса = 32 пробы: доля с разбросом, не 8 проб
     for _ in range(30):
         life.live(100.0)                                   # 3 с тишины после загрузки: фон прибора
     if int(o.get("teach", 0)):
@@ -84,36 +96,6 @@ def main(o: dict) -> None:
         from brain.speech_queue import teach
 
         teach(life, pairs, int(o["teach"]), log=lambda m: print(m, flush=True))
-
-    log, any_word, partner, ordered, both = [], 0, 0, 0, 0
-    produced: set[str] = set()
-    # Пары спрашиваются в обе стороны: «3+ слова» — по всему словарю мозга, не только по первым словам пар.
-    for _ in range(asks):
-        for a, b, first, second in [(x, y, x, y) for x, y in pairs] + [(y, x, x, y) for x, y in pairs]:
-            said = answer(life, a)
-            log.append(f"  «{a}» → {' '.join(said) or '— молчит'}")
-            any_word += bool(said)
-            produced.update(w for w in said if w != a)
-            if b in said:
-                partner += 1
-                if a in said:
-                    both += 1
-                    ordered += said.index(first) < said.index(second)     # порядок, как учили
-    n = asks * 2 * len(pairs)
-
-    # Веха 36 мес «разговор в 2 обмена» (CDC: «talks with you in conversation using at least two back-and-forth
-    # exchanges»): обмен 1 — слово пары, обмен 2 — нейтральная реплика (незнакомое слово без пары); ответ на теме —
-    # слов этой пары больше, чем слов чужих пар. Без контекста прошлого обмена ответ на «а» один и тот же для всех тем —
-    # на теме не больше половины. Перед каждым разговором — тишина (прошлая тема гаснет).
-    neutral = o.get("neutral", "а")
-    pair_of = {w: i for i, pr in enumerate(pairs) for w in pr}
-
-    def on_topic(said: list[str], topic: int) -> bool:
-        mine = sum(1 for w in said if pair_of.get(w) == topic)
-        other = sum(1 for w in said if w in pair_of and pair_of[w] != topic)
-        return mine > other
-
-    talk, talks = 0, 0
 
     def gap() -> None:
         # Конец разговора — граница события, как между предложениями при чтении (провал ACh: план очереди и рабочая
@@ -126,10 +108,44 @@ def main(o: dict) -> None:
         if ach is not None:
             ach.fill_(1.0)
 
+    log, any_word, partner, ordered, both, clean = [], 0, 0, 0, 0, 0
+    pair_of = {w: i for i, pr in enumerate(pairs) for w in pr}
+    produced: set[str] = set()
+    # Пары спрашиваются в обе стороны: «3+ слова» — по всему словарю мозга, не только по первым словам пар.
+    for _ in range(asks):
+        for a, b, first, second in [(x, y, x, y) for x, y in pairs] + [(y, x, x, y) for x, y in pairs]:
+            # Каждый вопрос — отдельный разговор (граница gap, как в «разговоре в 2 обмена»): без неё прошлые ответы
+            # копились, и к 5-му вопросу рот говорил все 4 слова (runs/prof_s1.log: без чужой пары 1/32).
+            gap()
+            said = answer(life, a)
+            log.append(f"  «{a}» → {' '.join(said) or '— молчит'}")
+            any_word += bool(said)
+            produced.update(w for w in said if w != a)
+            if b in said:
+                partner += 1
+                clean += not any(pair_of.get(w, pair_of[a]) != pair_of[a] for w in said)   # без слов чужой пары
+                if a in said:
+                    both += 1
+                    ordered += said.index(first) < said.index(second)     # порядок, как учили
+    n = asks * 2 * len(pairs)
+
+    # Веха 36 мес «разговор в 2 обмена» (CDC: «talks with you in conversation using at least two back-and-forth
+    # exchanges»): обмен 1 — слово пары, обмен 2 — нейтральная реплика (незнакомое слово без пары); ответ на теме —
+    # слов этой пары больше, чем слов чужих пар. Без контекста прошлого обмена ответ на «а» один и тот же для всех тем —
+    # на теме не больше половины. Перед каждым разговором — тишина (прошлая тема гаснет).
+    neutral = o.get("neutral", "а")
+
+    def on_topic(said: list[str], topic: int) -> bool:
+        mine = sum(1 for w in said if pair_of.get(w) == topic)
+        other = sum(1 for w in said if w in pair_of and pair_of[w] != topic)
+        return mine > other
+
+    talk, talks = 0, 0
+
     gap()
     ctrl = answer(life, neutral)
     log.append(f"  контроль: «{neutral}» без разговора → {' '.join(ctrl) or '— молчит'}")
-    for _ in range(asks):
+    for _ in range(int(o.get("talk_asks", asks))):
         for x, y in pairs:
             for first in (x, y):
                 gap()
@@ -143,6 +159,7 @@ def main(o: dict) -> None:
     vocab = sum(1 for w in life.vocab if not w.startswith("_"))
     cap = life.port.cfg.words_count
     vocab_note = f"словарь {vocab}, мест в порту {cap}"
+    total = 50
     shown: dict[bool, list[bool]] = {False: [], True: []}      # показ: предмет (False) / действие (True) → назвал ли
     if life.nemo is not None:
         # Словарь — слова, которые мозг называет по значению (значение → ансамбль → звук), а не длина списка.
@@ -226,6 +243,25 @@ def main(o: dict) -> None:
     for months, text, ok, note in rows:
         print(f"  {months:2d} мес  {'✓' if ok else '✗'}  {text} ({note})")
     print("  не предъявить чатом: " + "; ".join(skipped))
+    # Профиль способностей — итог экзамена: доля успехов k/n по строке (сводка зёрен — tools/profile_sum.py).
+    # Строки без теста — «нет теста»: способность не измерена (не ноль и не плюс). Возраст CDC — одна строка.
+    profile = [
+        ("ассоциация (слово → партнёр)", partner, n),
+        ("избирательность (партнёр без слов чужой пары)", clean, n),
+        ("последовательность (пара по порядку)", ordered, n),
+        ("словарь по значению (NEMO, упрощение)", vocab, total if life.nemo is not None else 50),
+        ("называние вслух (показ → рот)", sum(shown[False]) + sum(shown[True]), len(shown[False]) + len(shown[True])),
+        ("рабочая память (тема прошлого обмена)", talk, talks),
+        ("слово с одного раза", int(bool(fresh)), 0 if fresh is None else 1),
+        ("местоимения о себе (правило роли, упрощение)", int(bool(self_used)) + int(my_name in said_name), 2),
+        ("вопросы (метапознание)", int(bool(asked_q)), 1),
+        ("композиция новых фраз", None, None),
+        ("обобщение", None, None),
+        ("предсказание и переучивание (A→B, затем A→C)", None, None),
+    ]
+    for name, k, m in profile:
+        print(f"ПРОФИЛЬ {name}: " + ("нет теста" if k is None else f"{k}/{m}"))
+    print(f"ПРОФИЛЬ вехи речи CDC (возраст): {age}")
     print(f"ВОЗРАСТ ПО ВЕХАМ РЕЧИ: {age} мес" + (" (ни одна полоса не пройдена)" if age == 0 else "")
           + " — без зрения, слуха звуков и тела")
 
